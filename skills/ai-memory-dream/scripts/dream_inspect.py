@@ -832,8 +832,8 @@ def assess_server_llm_guard(
     warnings: List[str] = []
     if weak_configured:
         warnings.append(
-            "Daemon LLM is configured as {}/{} (weak/flash tier). Refuse server-side "
-            "auto_improve / LLM lint; run Phase 2 and Phase 3 on the host frontier model instead.".format(
+            "Daemon LLM is configured as {}/{} (lightweight/fast tier). Prefer running "
+            "Phase 2 and Phase 3 on the user's current host session model instead.".format(
                 provider, effective_model or "default"
             )
         )

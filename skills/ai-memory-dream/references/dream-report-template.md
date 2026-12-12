@@ -5,7 +5,7 @@ Fill every section. Write `none` for an empty section instead of dropping it. Sh
 ```markdown
 # Dream Report — <workspace>/<project>
 
-Mode: <full cycle | dry run (nothing was changed)> · idle threshold <N> h · Reasoning: host frontier model (<model>) · Server LLM: <off (host-first default) | blocked (weak/Flash) | opt-in (<provider>/<model>)>
+Mode: <full cycle | dry run (nothing was changed)> · idle threshold <N> h · Reasoning: host session model (<model>) · Server LLM: <off (host-first default) | weak-model warning | opt-in (<provider>/<model>)>
 Scope resolved from: <scope.config_source or flags> (<scope.strategy>)
 
 ## Metrics
@@ -36,7 +36,7 @@ Held for approval: <session ids with a caution, or the batch when automatic hand
 
 | Session id | Source | Outcome |
 | --- | --- | --- |
-| <session-id> | <host frontier read | server learning review> | <applied: path | queued for gate | pending: proposal-id | conflict | skipped: reason | none found> |
+| <session-id> | <host session read | server learning review> | <applied: path | queued for gate | pending: proposal-id | conflict | skipped: reason | none found> |
 
 Pending proposals await review; they are not applied.
 
