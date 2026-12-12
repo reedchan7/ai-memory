@@ -7,10 +7,10 @@ Pass the resolved `workspace` and `project` on every call below. The CLI derives
 | Step | MCP tool and the arguments this cycle uses | CLI equivalent |
 | --- | --- | --- |
 | Finalize a session | none | The `finalize_command` printed by the inspector: `ai-memory finalize-session --agent <agent> --session-id <id> --workspace <name> --project <name> --json` |
-| Lint | `memory_lint`: `dry_run`, `no_llm` | `ai-memory lint [--dry-run] [--no-llm] --workspace <name> --project <name>` |
+| Lint | `memory_lint`: `dry_run`, `no_llm` (pass `no_llm: true` by default) | `ai-memory lint [--dry-run] --no-llm --workspace <name> --project <name>` |
 | Sweep preview | `memory_forget_sweep`: `dry_run: true` | `ai-memory forget-sweep --dry-run --workspace <name> --project <name>` |
-| Learning review | `memory_auto_improve`: `session_id` | `ai-memory auto-improve --session-id <id> --workspace <name> --project <name> --json` |
-| Read a session | `memory_read_session_observations`: `session_id`, `kinds`, `limit`, `offset`, `query`, `body_max_chars` | none |
+| Learning review (opt-in `--allow-server-llm` only, non-weak server model) | `memory_auto_improve`: `session_id` | `ai-memory auto-improve --session-id <id> --workspace <name> --project <name> --json` |
+| Read a session (default host-frontier path) | `memory_read_session_observations`: `session_id`, `kinds`, `limit`, `offset`, `query`, `body_max_chars` | `python3 <skill-dir>/scripts/dream_inspect.py --dump-session <id> [--data-dir <dir>]` |
 | Read a page | `memory_read_page`: `path`, `include_related` | `ai-memory read-page --path <path> --workspace <name> --project <name> --json` |
 | Write a page | `memory_write_page`: `path`, `body`, `tier`, `tags`, `pinned`, `expires_at` | `ai-memory write-page --path <path> --body - --tier <tier> [--pinned] [--tag <tag>] [--kind <kind>] --workspace <name> --project <name>` with the body on stdin |
 | Staged proposals | none | `ai-memory pending-writes list`, `show <id>`, `diff <id>`, `approve <id>`, `reject <id> --reason <text>`, each with `--workspace <name> --project <name>` |

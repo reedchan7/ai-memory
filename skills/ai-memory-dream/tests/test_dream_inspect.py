@@ -823,6 +823,93 @@ class StoreTestsMixin:
         self.assertNotIn("127.0.0.1:49374", dumped)
         self.assertTrue(any("handoff" in note for note in report["idle_open_sessions"]["notes"]))
 
+    def test_server_llm_guard_blocks_weak_models_and_never_leaks_secrets(self) -> None:
+        import plistlib
+
+        # 1. Weak default gemini (gemini-3.5-flash) in LaunchAgent plist + consolidate_on_end=true -> blocks_finalize
+        launch_agents = self.home / "Library" / "LaunchAgents"
+        launch_agents.mkdir(parents=True, exist_ok=True)
+        plist_path = launch_agents / "co.akitaonrails.ai-memory.plist"
+        with plist_path.open("wb") as fh:
+            plistlib.dump({
+                "EnvironmentVariables": {
+                    "AI_MEMORY_LLM_PROVIDER": "gemini",
+                    "AI_MEMORY_CONSOLIDATE_ON_SESSION_END": "true",
+                    "GEMINI_API_KEY": "AIza-SECRET-DO-NOT-LEAK",
+                }
+            }, fh)
+
+        report_weak = self.inspect(env={"HOME": str(self.home)})
+        guard_weak = report_weak["health"]["server_llm_guard"]
+        self.assertTrue(guard_weak["weak_server_llm"])
+        self.assertTrue(guard_weak["blocks_server_llm"])
+        self.assertTrue(guard_weak["blocks_finalize"])
+        self.assertIn("flash", (guard_weak["configured_model"] or "").lower())
+        self.assertTrue(guard_weak["warnings"])
+        self.assertNotIn("AIza-SECRET-DO-NOT-LEAK", json.dumps(report_weak))
+
+        # 2. Server LLM disabled in plist -> weak_server_llm=False, blocks_finalize=False, blocks_server_llm=True
+        with plist_path.open("wb") as fh:
+            plistlib.dump({
+                "EnvironmentVariables": {
+                    "AI_MEMORY_CONSOLIDATE_ON_SESSION_END": "false",
+                    "GEMINI_API_KEY": "AIza-SECRET-DO-NOT-LEAK",
+                }
+            }, fh)
+        report_off = self.inspect(env={"HOME": str(self.home)})
+        guard_off = report_off["health"]["server_llm_guard"]
+        self.assertFalse(guard_off["weak_server_llm"])
+        self.assertTrue(guard_off["blocks_server_llm"])
+        self.assertFalse(guard_off["blocks_finalize"])
+        self.assertEqual(guard_off["warnings"], [])
+
+        # 3. Frontier model explicitly configured -> allowed
+        with plist_path.open("wb") as fh:
+            plistlib.dump({
+                "EnvironmentVariables": {
+                    "AI_MEMORY_LLM_PROVIDER": "anthropic",
+                    "AI_MEMORY_LLM_MODEL": "claude-opus-5-5",
+                    "AI_MEMORY_CONSOLIDATE_ON_SESSION_END": "false",
+                }
+            }, fh)
+        report_strong = self.inspect(env={"HOME": str(self.home)})
+        guard_strong = report_strong["health"]["server_llm_guard"]
+        self.assertFalse(guard_strong["weak_server_llm"])
+        self.assertFalse(guard_strong["blocks_server_llm"])
+        self.assertFalse(guard_strong["blocks_finalize"])
+
+        # 4. Weak model classifier unit checks
+        for weak in ("gemini-3.5-flash", "gemini-2.5-flash-lite", "gpt-4o-mini", "claude-haiku-4-5", "qwen-7b"):
+            self.assertTrue(di.is_weak_model_name(weak), weak)
+        for strong in ("gemini-4-neon-xhigh", "claude-fable-5-2", "claude-opus-5-5", "gpt-5.4"):
+            self.assertFalse(di.is_weak_model_name(strong), strong)
+
+    def test_dump_session_extracts_bounded_observations_readonly(self) -> None:
+        sid = self.store.session(self.pid, agent="antigravity-cli", started_at=NOW - 5 * HOUR, ended_at=NOW - 4 * HOUR)
+        self.store.observations(sid, 2, NOW - 4 * HOUR - 600 * US, kind="user-prompt")
+        self.store.observations(sid, 2, NOW - 4 * HOUR - 300 * US, kind="stop")
+        self.store.observations(sid, 15, NOW - 4 * HOUR - 60 * US, kind="post-tool-use")
+        self.store.commit()
+        sid_str = str(uuid.UUID(bytes=sid))
+
+        before_bytes = self.store.db_path.read_bytes()
+        dumped_proc = self._run_cli("--dump-session", sid_str, "--dump-max-obs", "5", "--dump-body-max-chars", "120")
+        self.assertEqual(dumped_proc.returncode, 0, dumped_proc.stderr)
+        payload = json.loads(dumped_proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["read_only"])
+        self.assertEqual(payload["session"]["session_id"], sid_str)
+        self.assertEqual(len(payload["user_prompts"]), 2)
+        self.assertEqual(len(payload["stop_events"]), 2)
+        self.assertLessEqual(len(payload["substantive_events"]), 5)
+        self.assertEqual(payload["substantive_sampled_from"], 15)
+        self.assertEqual(self.store.db_path.read_bytes(), before_bytes)
+
+        bad_uuid = self._run_cli("--dump-session", "not-a-uuid")
+        self.assertEqual(bad_uuid.returncode, di.EXIT_USAGE)
+        missing_uuid = self._run_cli("--dump-session", str(uuid.uuid4()))
+        self.assertEqual(missing_uuid.returncode, di.EXIT_SCOPE_NOT_FOUND)
+
     # -- ephemeral scopes ------------------------------------------------
     def test_ephemeral_scope_pollution_groups_and_guards(self) -> None:
         store = self.store

@@ -28,6 +28,7 @@ import difflib
 import fnmatch
 import json
 import os
+import plistlib
 import re
 import shlex
 import sqlite3
@@ -748,10 +749,124 @@ def suggest_projects(
 # ---------------------------------------------------------------------------
 
 
+WEAK_MODEL_RE = re.compile(
+    r"(?:^|[-_./:])(flash|lite|mini|haiku|nano|small|tiny|8b|7b|3b)(?:$|[-_./:])",
+    re.IGNORECASE,
+)
+
+# Non-secret daemon env keys safe to read from the macOS LaunchAgent plist or process env.
+_DAEMON_LLM_KEYS = (
+    "AI_MEMORY_LLM_PROVIDER",
+    "AI_MEMORY_LLM_MODEL",
+    "AI_MEMORY_CONSOLIDATE_ON_SESSION_END",
+)
+
+
+def _read_daemon_llm_env(home: Optional[Path], env: Optional[Dict[str, str]]) -> Tuple[Dict[str, str], Optional[str]]:
+    """Read only the three non-secret LLM env keys from the LaunchAgent plist (macOS) or env."""
+    found: Dict[str, str] = {}
+    source: Optional[str] = None
+    if home is not None:
+        plist_path = home / "Library" / "LaunchAgents" / "co.akitaonrails.ai-memory.plist"
+        if plist_path.is_file():
+            try:
+                with plist_path.open("rb") as fh:
+                    pl = plistlib.load(fh)
+                ev = pl.get("EnvironmentVariables")
+                if isinstance(ev, dict):
+                    for key in _DAEMON_LLM_KEYS:
+                        val = ev.get(key)
+                        if isinstance(val, str) and val.strip():
+                            found[key] = val.strip()
+                    source = str(plist_path)
+            except Exception:
+                pass
+    env_map = os.environ if env is None else env
+    for key in _DAEMON_LLM_KEYS:
+        if key not in found:
+            val = env_map.get(key)
+            if isinstance(val, str) and val.strip():
+                found[key] = val.strip()
+                if source is None:
+                    source = "env"
+    return found, source
+
+
+def is_weak_model_name(model: Optional[str], provider: Optional[str] = None) -> bool:
+    """Return True when a model/provider resolves to a fast/flash/mini/lite tier."""
+    if model and WEAK_MODEL_RE.search(model):
+        return True
+    if not model and provider and provider.lower() == "gemini":
+        # crates/ai-memory-llm/src/gemini.rs default model is gemini-3.5-flash.
+        return True
+    return False
+
+
+def assess_server_llm_guard(
+    auto: Dict[str, Any],
+    server_config: Dict[str, Any],
+    home: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Check whether the daemon LLM is a weak/Flash model that should be blocked."""
+    daemon_env, env_source = _read_daemon_llm_env(home, env)
+    provider = daemon_env.get("AI_MEMORY_LLM_PROVIDER")
+    explicit_model = daemon_env.get("AI_MEMORY_LLM_MODEL")
+    if explicit_model:
+        effective_model: Optional[str] = explicit_model
+    elif provider and provider.lower() == "gemini":
+        effective_model = "gemini-3.5-flash (provider default)"
+    else:
+        effective_model = None
+
+    consolidate_raw = daemon_env.get("AI_MEMORY_CONSOLIDATE_ON_SESSION_END", "").lower()
+    consolidate_on_end = consolidate_raw in ("1", "true", "yes", "on")
+    cfg_values = server_config.get("values", {})
+    scheduler_enabled = bool(cfg_values.get("auto_improve.scheduler.enabled", True))
+    last_model = auto.get("store_last_model")
+
+    weak_configured = bool(provider) and is_weak_model_name(explicit_model, provider)
+    blocks_server_llm = (not provider) or weak_configured
+    blocks_finalize = weak_configured and (consolidate_on_end or scheduler_enabled)
+
+    warnings: List[str] = []
+    if weak_configured:
+        warnings.append(
+            "Daemon LLM is configured as {}/{} (weak/flash tier). Refuse server-side "
+            "auto_improve / LLM lint; run Phase 2 and Phase 3 on the host frontier model instead.".format(
+                provider, effective_model or "default"
+            )
+        )
+    if blocks_finalize:
+        triggers = []
+        if consolidate_on_end:
+            triggers.append("AI_MEMORY_CONSOLIDATE_ON_SESSION_END=true")
+        if scheduler_enabled:
+            triggers.append("[auto_improve.scheduler] enabled = true")
+        warnings.append(
+            "Finalizing sessions right now would trigger weak-model server processing ({}). "
+            "Disable the weak server LLM or upgrade it before finalizing.".format(", ".join(triggers))
+        )
+
+    return {
+        "source": env_source,
+        "configured_provider": provider,
+        "configured_model": effective_model,
+        "consolidate_on_session_end": consolidate_on_end,
+        "scheduler_enabled": scheduler_enabled,
+        "last_observed_model": last_model,
+        "weak_server_llm": weak_configured,
+        "blocks_server_llm": blocks_server_llm,
+        "blocks_finalize": blocks_finalize,
+        "warnings": warnings,
+    }
+
+
 def collect_health(
     conn: sqlite3.Connection, ws_id: Optional[bytes], proj_id: Optional[bytes],
     available: Dict[str, bool], server_config: Dict[str, Any], db_path: Path,
     now: int, idle_cutoff: int,
+    home: Optional[Path] = None, env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     health: Dict[str, Any] = {}
 
@@ -812,6 +927,7 @@ def collect_health(
             auto["days_since_store_last_run"] = round((now - row[1]) / US_PER_DAY, 1)
     health["auto_improve"] = auto
     health["server_config"] = server_config
+    health["server_llm_guard"] = assess_server_llm_guard(auto, server_config, home=home, env=env)
 
     if ws_id is None or proj_id is None:
         return health
@@ -2040,7 +2156,8 @@ def inspect(
             "scope": scope,
         }
         report["health"] = collect_health(
-            conn, ws_id, proj_id, available, server_config, db_path, now, idle_cutoff
+            conn, ws_id, proj_id, available, server_config, db_path, now, idle_cutoff,
+            home=home, env=env,
         )
 
         if proj_id is None or ws_id is None:
@@ -2099,6 +2216,160 @@ def inspect(
     return report
 
 
+def dump_session_observations(
+    data_dir: Path,
+    session_id: str,
+    max_obs: int = 80,
+    body_max_chars: int = 600,
+    now: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Read-only bounded extraction of a session's observations for host-agent distillation."""
+    now = now_us() if now is None else now
+    data_dir = Path(os.path.abspath(str(Path(data_dir).expanduser())))
+    db_path = data_dir / "db" / "memory.sqlite"
+    try:
+        sid_bytes = uuid.UUID(session_id).bytes
+    except ValueError as error:
+        raise InspectError("invalid_session_id", "Invalid session UUID: {}".format(error), EXIT_USAGE)
+
+    def _clip(text: Optional[str], limit: int) -> str:
+        if not text:
+            return ""
+        text = text.strip()
+        if len(text) <= limit:
+            return text
+        return text[:limit] + " ...[truncated {} chars]".format(len(text) - limit)
+
+    conn = open_readonly(db_path)
+    try:
+        check_schema(conn)
+        conn.execute("BEGIN")
+        row = conn.execute(
+            "SELECT s.agent_kind, s.cwd, s.started_at, s.ended_at, w.name, p.name "
+            "FROM sessions s "
+            "JOIN workspaces w ON w.id = s.workspace_id "
+            "JOIN projects p ON p.id = s.project_id "
+            "WHERE s.id = ?",
+            (sid_bytes,),
+        ).fetchone()
+        if not row:
+            conn.execute("ROLLBACK")
+            raise InspectError(
+                "session_not_found",
+                "Session {} does not exist in this store.".format(session_id),
+                EXIT_SCOPE_NOT_FOUND,
+            )
+        agent_kind, cwd, started_at, ended_at, ws_name, proj_name = row
+        counts_by_kind = {
+            kind: cnt
+            for kind, cnt in conn.execute(
+                "SELECT kind, COUNT(*) FROM observations WHERE session_id = ? GROUP BY kind ORDER BY COUNT(*) DESC",
+                (sid_bytes,),
+            )
+        }
+        total_obs = sum(counts_by_kind.values())
+
+        def _fetch_kind(kind: str, limit: int) -> List[Dict[str, Any]]:
+            items = []
+            for title, body, created_at in conn.execute(
+                "SELECT title, body, created_at FROM observations "
+                "WHERE session_id = ? AND kind = ? ORDER BY created_at ASC LIMIT ?",
+                (sid_bytes, kind, limit),
+            ):
+                items.append({
+                    "at": iso(created_at),
+                    "title": _clip(title, 180),
+                    "body": _clip(body, body_max_chars),
+                })
+            return items
+
+        user_prompts = _fetch_kind("user-prompt", 40)
+        stop_events = [
+            e for e in _fetch_kind("stop", 40) if e["title"] or e["body"]
+        ]
+
+        # Sample substantive non-lifecycle events (stratified across timeline, prioritizing edits/commands/errors).
+        other_rows = conn.execute(
+            "SELECT kind, title, body, created_at FROM observations "
+            "WHERE session_id = ? AND kind NOT IN ('user-prompt', 'stop', 'session-start', 'session-end') "
+            "ORDER BY created_at ASC",
+            (sid_bytes,),
+        ).fetchall()
+        conn.execute("ROLLBACK")
+    finally:
+        conn.close()
+
+    def _is_high_priority(kind: str, title: str, body: str) -> bool:
+        hay = (title + " " + body[:200]).lower()
+        return any(tok in hay for tok in (
+            "edit", "write", "commit", "git ", "error", "fail", "test", "deploy",
+            "migration", "fix", "patch", "replace", "delete", "create", "cargo", "go test", "pytest", "pnpm",
+        ))
+
+    prioritized: List[Tuple[int, str, str, str, int]] = []
+    regular: List[Tuple[int, str, str, str, int]] = []
+    for idx, (kind, title, body, created_at) in enumerate(other_rows):
+        t = title or ""
+        b = body or ""
+        if _is_high_priority(kind, t, b):
+            prioritized.append((idx, kind, t, b, created_at))
+        else:
+            regular.append((idx, kind, t, b, created_at))
+
+    def _stratified(seq: Sequence[Tuple[int, str, str, str, int]], cap: int) -> List[Tuple[int, str, str, str, int]]:
+        if cap <= 0 or not seq:
+            return []
+        if len(seq) <= cap:
+            return list(seq)
+        step = (len(seq) - 1) / float(cap - 1) if cap > 1 else 0.0
+        indices = sorted({int(round(i * step)) for i in range(cap)})
+        return [seq[i] for i in indices]
+
+    chosen_pri = _stratified(prioritized, max_obs)
+    remaining = max(0, max_obs - len(chosen_pri))
+    chosen_reg = _stratified(regular, remaining)
+    chosen = sorted(chosen_pri + chosen_reg, key=lambda item: item[0])
+
+    substantive = [
+        {
+            "seq_index": idx,
+            "kind": kind,
+            "at": iso(created_at),
+            "title": _clip(title, 180),
+            "body": _clip(body, body_max_chars),
+        }
+        for idx, kind, title, body, created_at in chosen
+    ]
+
+    duration_secs = None
+    if started_at is not None and ended_at is not None and ended_at >= started_at:
+        duration_secs = int((ended_at - started_at) / US_PER_SEC)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": True,
+        "read_only": True,
+        "generated_at": iso(now),
+        "untrusted_content_notice": UNTRUSTED_NOTICE,
+        "session": {
+            "session_id": str(uuid.UUID(bytes=sid_bytes)),
+            "workspace": ws_name,
+            "project": proj_name,
+            "agent": agent_kind,
+            "cwd": cwd,
+            "started_at": iso(started_at),
+            "ended_at": iso(ended_at),
+            "duration_secs": duration_secs,
+            "total_observations": total_obs,
+            "counts_by_kind": counts_by_kind,
+        },
+        "user_prompts": user_prompts,
+        "stop_events": stop_events,
+        "substantive_events": substantive,
+        "substantive_sampled_from": len(other_rows),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
@@ -2138,6 +2409,18 @@ def render_text(report: Dict[str, Any]) -> str:
                 auto.get("days_since_store_last_run", "n/a"),
                 auto.get("scope_completed_sessions_without_run", "n/a"),
             ))
+        guard = health.get("server_llm_guard")
+        if guard:
+            prov = guard.get("configured_provider") or "disabled"
+            mod = guard.get("configured_model") or "none"
+            status_tag = "WEAK-BLOCKED" if guard.get("weak_server_llm") else ("off" if prov == "disabled" else "ok")
+            lines.append("server-llm: {} ({}/{}) | consolidate_on_end={} | scheduler={}".format(
+                status_tag, prov, mod,
+                "on" if guard.get("consolidate_on_session_end") else "off",
+                "on" if guard.get("scheduler_enabled") else "off",
+            ))
+            for warn in guard.get("warnings", []):
+                lines.append("  ! " + warn)
 
     idle = report.get("idle_open_sessions")
     if idle:
@@ -2230,6 +2513,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stale-days", type=int, default=60, help="semantic/procedural pages untouched for this long are listed as stale (default 60)")
     parser.add_argument("--max-items", type=int, default=25, help="cap on listed hygiene items per section (default 25)")
     parser.add_argument("--briefing-max-chars", type=int, default=None, help="what-if briefing budget instead of the marker's [briefing] max_chars")
+    parser.add_argument("--dump-session", metavar="UUID", help="read-only bounded dump of one session's observations for host-frontier-agent distillation, then exit")
+    parser.add_argument("--dump-max-obs", type=int, default=80, help="max sampled non-prompt events for --dump-session (default 80)")
+    parser.add_argument("--dump-body-max-chars", type=int, default=600, help="per-observation body char cap for --dump-session (default 600)")
     parser.add_argument("--section", action="append", default=[], choices=SECTIONS, metavar="NAME", help="print only this report section (repeatable; scope is always kept): " + ", ".join(SECTIONS))
     parser.add_argument("--format", choices=("json", "text"), default="json")
     return parser
@@ -2241,6 +2527,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({"ok": False, "error": "usage", "message": "numeric options must be >= 0"}))
         return EXIT_USAGE
     data_dir = Path(args.data_dir).expanduser() if args.data_dir else default_data_dir()
+    if args.dump_session:
+        try:
+            dumped = dump_session_observations(
+                data_dir=data_dir,
+                session_id=args.dump_session,
+                max_obs=max(1, args.dump_max_obs),
+                body_max_chars=max(80, args.dump_body_max_chars),
+            )
+        except InspectError as error:
+            print(json.dumps(error.to_json(), ensure_ascii=False, indent=2))
+            return error.exit_code
+        except sqlite3.Error as error:
+            print(json.dumps({"ok": False, "error": "sqlite_error", "message": str(error)}, indent=2))
+            return EXIT_USAGE
+        print(json.dumps(dumped, ensure_ascii=False, indent=1))
+        return EXIT_OK
     cwd = Path(args.cwd).expanduser() if args.cwd else Path(os.getcwd())
     try:
         report = inspect(
