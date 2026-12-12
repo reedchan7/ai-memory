@@ -2477,6 +2477,405 @@ fn publish_active_project_for_event(
     }
 }
 
+/// Outcome of attempting server-side idle-session auto-finalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleFinalizeOutcome {
+    /// Session was open or resumed with new work and has now been finalized.
+    Finalized,
+    /// Session had already ended with no substantive observations since its last end.
+    AlreadyEnded,
+    /// Session recorded fresh activity after the idle cutoff before admission committed.
+    StillActive,
+    /// Session no longer exists or its persisted scope changed concurrently.
+    /// (An agent-kind collision surfaces as `Err(StoreError::SessionCollision)`.)
+    MissingOrMismatched,
+}
+
+/// Finalize a single idle session directly by its persisted `(workspace_id, project_id)`.
+///
+/// Unlike HTTP `/hook` ingress, this path never invokes scope-creating lookup
+/// (`resolve_project_ids_inner`), never touches the filesystem for git discovery,
+/// and never mutates `ActiveProject`. Admission atomically verifies that the
+/// session's latest non-`session-end` activity is still at or before
+/// `idle_before_micros` and claims a deterministic generation-scoped ingest key
+/// (`idle-<session_uuid>-<ended_observation_count>`) so retrying after a
+/// downstream failure resumes cleanly without duplicating synthetic `SessionEnd`
+/// observations. If the session or its project was purged concurrently,
+/// admission fails closed with [`IdleFinalizeOutcome::MissingOrMismatched`].
+///
+/// # Errors
+/// Propagates store or wiki errors from admission or session-end completion.
+pub async fn finalize_idle_session(
+    state: &HookState,
+    candidate: &ai_memory_store::IdleSessionCandidate,
+    idle_before_micros: i64,
+) -> anyhow::Result<IdleFinalizeOutcome> {
+    let ws = candidate.workspace_id;
+    let proj = candidate.project_id;
+    let session_id = candidate.session_id;
+    let ingest_key = format!(
+        "idle-{}-{}",
+        session_id.0.simple(),
+        candidate.ended_observation_count
+    );
+    let new_session = NewSession {
+        id: session_id,
+        workspace_id: ws,
+        project_id: proj,
+        agent_kind: candidate.agent_kind,
+        cwd: None,
+        actor_user: None,
+    };
+    let raw_obs = NewObservation {
+        session_id,
+        workspace_id: ws,
+        project_id: proj,
+        kind: ObservationKind::SessionEnd,
+        extension: None,
+        source_event: Some("idle-session-finalize".to_string()),
+        title: "session-end (idle timeout)".to_string(),
+        body: String::new(),
+        importance: importance_for(HookEvent::SessionEnd),
+    };
+    let sanitized = Sanitized::new(raw_obs, &state.sanitizer);
+    let log_title = sanitized.inner().title.clone();
+
+    let admission = state
+        .writer
+        .admit_idle_session_end(
+            new_session,
+            sanitized,
+            ingest_key.clone(),
+            idle_before_micros,
+        )
+        .await?;
+
+    let (admitted, ingest) = match admission {
+        HookSessionAdmission::StillActive => {
+            return Ok(IdleFinalizeOutcome::StillActive);
+        }
+        HookSessionAdmission::InvalidMissingEnd | HookSessionAdmission::InvalidScopedEnd => {
+            return Ok(IdleFinalizeOutcome::MissingOrMismatched);
+        }
+        HookSessionAdmission::AlreadyEnded { session } => {
+            recover_already_ended_session(state, &session).await?;
+            let _ = state
+                .writer
+                .complete_observation_ingest_if_claimed(session.project_id(), ingest_key)
+                .await?;
+            return Ok(IdleFinalizeOutcome::AlreadyEnded);
+        }
+        HookSessionAdmission::Observation { session, ingest }
+        | HookSessionAdmission::EndOpen { session, ingest }
+        | HookSessionAdmission::ReEnd { session, ingest } => (session, ingest),
+    };
+
+    if ingest == IngestObservationOutcome::AlreadyComplete {
+        return Ok(IdleFinalizeOutcome::AlreadyEnded);
+    }
+    if ingest == IngestObservationOutcome::ResumePending {
+        debug!(
+            session = %session_id,
+            "resuming incomplete idle-session auto-finalization"
+        );
+    } else if let Err(e) = log::append_event(
+        &state.wiki,
+        ws,
+        proj,
+        Timestamp::now(),
+        HookEvent::SessionEnd,
+        log_title.as_str(),
+    ) {
+        warn!(error = %e, "log.md append failed");
+    }
+
+    complete_session_end(state, &admitted, SessionEndMode::Idle).await?;
+    state
+        .writer
+        .complete_observation_ingest(proj, ingest_key)
+        .await?;
+    Ok(IdleFinalizeOutcome::Finalized)
+}
+
+async fn recover_already_ended_session(
+    state: &HookState,
+    session: &ai_memory_store::AdmittedSession,
+) -> anyhow::Result<()> {
+    let session_id = session.session_id();
+    let commit_msg = format!("repair session {}", short_id(&session_id.to_string()));
+    match state.wiki.commit_all(&commit_msg) {
+        Ok(Some(oid)) => debug!(commit = %oid, "wiki recovery auto-commit"),
+        Ok(None) => debug!("wiki clean during SessionEnd recovery"),
+        Err(e) => warn!(error = %e, "SessionEnd recovery auto-commit failed"),
+    }
+    let observations = state.reader.observations_for_session(session_id).await?;
+    if !is_ephemeral_session(&observations) {
+        enqueue_session_end_consolidation(
+            state,
+            session_id,
+            session.workspace_id(),
+            session.project_id(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Caller-specific policy for [`complete_session_end`].
+enum SessionEndMode {
+    /// Native HTTP `/hook` `SessionEnd` delivery: may emit an automatic
+    /// handoff (when unmanaged and `state.auto_handoff.writes()`) and reopens
+    /// any handoff claimed by a lifecycle-only receiver session.
+    Hook {
+        cwd: Option<String>,
+        managed: bool,
+        managed_run: Option<ManagedRunId>,
+        skip_webhooks: Vec<String>,
+    },
+    /// Server-side idle-timeout auto-finalization: never writes an automatic
+    /// handoff and preserves any handoff claimed by a lifecycle-only session
+    /// because the original client window may still hold the baton in context.
+    Idle,
+}
+
+/// Complete an admitted `SessionEnd`: close lifecycle-only sessions without
+/// artifacts, or synthesize the summary page, optional automatic handoff, git
+/// auto-commit, and durable consolidation queue entry.
+async fn complete_session_end(
+    state: &HookState,
+    admitted: &ai_memory_store::AdmittedSession,
+    mode: SessionEndMode,
+) -> anyhow::Result<()> {
+    let session_id = admitted.session_id();
+    let ws = admitted.workspace_id();
+    let proj = admitted.project_id();
+    let session_owner = parse_session_owner(admitted.owner().map(str::to_owned))?;
+    let session_actor = session_owner
+        .as_ref()
+        .map(IdentityKey::to_actor_context)
+        .unwrap_or_default();
+
+    let mut observations = state.reader.observations_for_session(session_id).await?;
+    if is_ephemeral_session(&observations) {
+        let outcome = match mode {
+            SessionEndMode::Hook { .. } => {
+                state
+                    .writer
+                    .end_admitted_lifecycle_only_session(admitted.clone())
+                    .await?
+            }
+            SessionEndMode::Idle => {
+                state
+                    .writer
+                    .end_admitted_lifecycle_only_session_preserving_handoffs(admitted.clone())
+                    .await?
+            }
+        };
+        match outcome {
+            ai_memory_store::LifecycleOnlyEndOutcome::Ended { reopened_handoff } => {
+                let commit_msg = format!(
+                    "lifecycle-only session {}",
+                    short_id(&session_id.to_string()),
+                );
+                match state.wiki.commit_all(&commit_msg) {
+                    Ok(Some(oid)) => debug!(commit = %oid, "lifecycle-only log auto-commit"),
+                    Ok(None) => debug!("wiki clean after lifecycle-only SessionEnd"),
+                    Err(e) => warn!(error = %e, "lifecycle-only log auto-commit failed"),
+                }
+                info!(
+                    session = %session_id,
+                    reopened_handoff = ?reopened_handoff,
+                    "lifecycle-only session ended without summary, handoff, or consolidation",
+                );
+                return Ok(());
+            }
+            ai_memory_store::LifecycleOnlyEndOutcome::Substantive => {
+                observations = state.reader.observations_for_session(session_id).await?;
+                debug!(
+                    session = %session_id,
+                    "substantive work raced lifecycle-only SessionEnd; using normal end path",
+                );
+                // The writer observed substantive work, so the refreshed
+                // set cannot still satisfy the lifecycle-only predicate.
+                debug_assert!(!is_ephemeral_session(&observations));
+            }
+        }
+    }
+
+    let new_page =
+        synthesize_session_page(ws, proj, session_id, admitted.agent_kind(), &observations);
+    let page_id = state
+        .wiki
+        .write_page(ai_memory_wiki::WritePageRequest {
+            workspace_id: new_page.workspace_id,
+            project_id: new_page.project_id,
+            path: new_page.path.clone(),
+            frontmatter: new_page.frontmatter_json.clone(),
+            body: new_page.body.clone(),
+            tier: new_page.tier,
+            pinned: new_page.pinned,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            // Attribute to the operator who OWNED the session, read back from
+            // the session row, not to whoever delivered this SessionEnd — a
+            // spool drain, an operator finalizing a stuck session, or a shared
+            // hook token can all carry a different identity. NULL stays
+            // anonymous/shared, including rows that predate owner recording.
+            actor: session_actor.clone(),
+            evidence: Vec::new(),
+        })
+        .await?;
+
+    // The baton follows the SESSION's owner, so it reaches the person who was
+    // working, not whoever flushed the event. Run through the ownership gate
+    // again because even an attributed session remains shared on a deployment
+    // that does not tell its operators apart — otherwise the baton lands in a
+    // bucket the operator's actorless transport cannot read.
+    let (handoff, admission_ctx, managed, managed_run, attempted_auto_handoff) = match mode {
+        SessionEndMode::Hook {
+            cwd,
+            managed,
+            managed_run,
+            skip_webhooks,
+        } => {
+            let handoff_owner = owner_stamp_for_event(state, session_owner.as_ref()).await;
+            let handoff = (!managed && state.auto_handoff.writes()).then(|| {
+                build_auto_handoff(
+                    ws,
+                    proj,
+                    admitted.agent_kind(),
+                    session_id,
+                    cwd,
+                    &observations,
+                    handoff_owner,
+                )
+            });
+            let attempted = handoff.is_some();
+            // Automatic SessionEnd handoffs are the bulk of handoff traffic;
+            // skipping admission here would leave a webhook seeing only the
+            // MCP-initiated minority and silently not enforcing its policy.
+            //
+            // Asked BEFORE the write below, which commits and cannot be undone:
+            // a policy answer that arrives after it can only take the baton
+            // away from a session that no longer exists. And whatever the
+            // answer is, it never aborts the handler — a refusal (or a webhook
+            // host that is down or slow, which a reject policy cannot tell
+            // apart) skips the handoff and is logged, while the session page,
+            // the queued consolidation and the auto-commit below still run.
+            //
+            // Only the webhooks that can refuse are awaited here; the observers
+            // are told below, once the row exists, so a mirror is never
+            // announced a baton that a failed insert (or a refusal further down
+            // the chain) meant never happened. Same order as the session-start
+            // claim and the MCP tools that raise this op.
+            let (handoff, admission_ctx) = match handoff {
+                Some(handoff) => {
+                    match state
+                        .wiki
+                        .authorize_operation(
+                            ws,
+                            proj,
+                            ai_memory_wiki::AdmissionOp::HandoffBegin,
+                            session_actor.clone(),
+                            skip_webhooks,
+                        )
+                        .await
+                    {
+                        Ok(ctx) => (Some(handoff), ctx),
+                        Err(e) => {
+                            warn!(
+                                session = %session_id,
+                                error = %e,
+                                "auto handoff refused by admission chain; session ends without a baton",
+                            );
+                            (None, None)
+                        }
+                    }
+                }
+                None => (None, None),
+            };
+            (handoff, admission_ctx, managed, managed_run, attempted)
+        }
+        SessionEndMode::Idle => (None, None, false, None, false),
+    };
+
+    // The end stamp and the baton commit in one transaction: a crash between
+    // them would leave an ended session whose successor has nothing to pick up.
+    // A managed run, an idle finalization, and an admission refusal all take
+    // the second arm, ending the session with no handoff at all.
+    let handoff_id = match handoff {
+        Some(handoff) => Some(
+            state
+                .writer
+                .end_admitted_session_with_handoff(admitted.clone(), Some(page_id), handoff)
+                .await?,
+        ),
+        None => {
+            state
+                .writer
+                .end_admitted_session(admitted.clone(), Some(page_id))
+                .await?;
+            None
+        }
+    };
+    if handoff_id.is_some()
+        && let Some(ctx) = &admission_ctx
+    {
+        state.wiki.notify_operation_observers(ctx);
+    }
+
+    // Auto-commit the wiki tree so the session/handoff/log.md changes land in
+    // git in one atomic snapshot.
+    let commit_msg = format!(
+        "session {}: {}",
+        short_id(&session_id.to_string()),
+        new_page.title.chars().take(60).collect::<String>(),
+    );
+    match state.wiki.commit_all(&commit_msg) {
+        Ok(Some(oid)) => debug!(commit = %oid, "wiki auto-commit"),
+        Ok(None) => debug!("wiki clean; no auto-commit"),
+        Err(e) => warn!(error = %e, "auto-commit failed"),
+    }
+
+    // Persist the optional LLM work before acknowledging the hook, after
+    // deterministic wiki writes are committed so the worker cannot race their
+    // git snapshot. Stale redelivery above repairs cancellation in the narrow
+    // window after `end_session`.
+    enqueue_session_end_consolidation(state, session_id, ws, proj).await?;
+    if let Some(handoff_id) = handoff_id {
+        info!(
+            session = %session_id,
+            page = %new_page.path,
+            handoff = %handoff_id,
+            "session ended; summary page + open handoff created",
+        );
+    } else if managed {
+        info!(
+            session = %session_id,
+            page = %new_page.path,
+            managed_run = ?managed_run,
+            "managed session ended; summary page written without duplicate legacy handoff",
+        );
+    } else if !attempted_auto_handoff {
+        info!(
+            session = %session_id,
+            page = %new_page.path,
+            "session ended; summary page written",
+        );
+    } else {
+        // Only reachable through the admission refusal above, which already
+        // warned with the reason; without this arm the refusal would be logged
+        // as a managed session end and hide why the baton is gone.
+        info!(
+            session = %session_id,
+            page = %new_page.path,
+            "session ended; summary page written without a handoff (admission refused)",
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 async fn process(
     state: &HookState,
@@ -2736,28 +3135,17 @@ async fn process_authorized(
             return Ok(());
         }
         HookSessionAdmission::AlreadyEnded { session } => {
-            let commit_msg = format!("repair session {}", short_id(&session_id.to_string()));
-            match state.wiki.commit_all(&commit_msg) {
-                Ok(Some(oid)) => debug!(commit = %oid, "wiki recovery auto-commit"),
-                Ok(None) => debug!("wiki clean during SessionEnd recovery"),
-                Err(e) => warn!(error = %e, "SessionEnd recovery auto-commit failed"),
-            }
-            let observations = state.reader.observations_for_session(session_id).await?;
-            if !is_ephemeral_session(&observations) {
-                enqueue_session_end_consolidation(
-                    state,
-                    session_id,
-                    session.workspace_id(),
-                    session.project_id(),
-                )
-                .await?;
-            }
+            recover_already_ended_session(state, &session).await?;
             if let Some(key) = ingest_key {
                 let _ = state
                     .writer
                     .complete_observation_ingest_if_claimed(session.project_id(), key)
                     .await?;
             }
+            return Ok(());
+        }
+        HookSessionAdmission::StillActive => {
+            warn!(session = %session_id, "unexpected StillActive on native hook admission");
             return Ok(());
         }
         HookSessionAdmission::Observation { session, ingest }
@@ -2851,196 +3239,17 @@ async fn process_authorized(
     // On SessionEnd, close boundary-only sessions without generated artifacts.
     // Substantive sessions synthesize the summary page and auto-handoff below.
     if matches!(env.event, HookEvent::SessionEnd) {
-        let mut observations = state.reader.observations_for_session(session_id).await?;
-        if is_ephemeral_session(&observations) {
-            let outcome = state
-                .writer
-                .end_admitted_lifecycle_only_session(admitted.clone())
-                .await?;
-            match outcome {
-                ai_memory_store::LifecycleOnlyEndOutcome::Ended { reopened_handoff } => {
-                    let commit_msg = format!(
-                        "lifecycle-only session {}",
-                        short_id(&session_id.to_string()),
-                    );
-                    match state.wiki.commit_all(&commit_msg) {
-                        Ok(Some(oid)) => debug!(commit = %oid, "lifecycle-only log auto-commit"),
-                        Ok(None) => debug!("wiki clean after lifecycle-only SessionEnd"),
-                        Err(e) => warn!(error = %e, "lifecycle-only log auto-commit failed"),
-                    }
-                    info!(
-                        session = %session_id,
-                        reopened_handoff = ?reopened_handoff,
-                        "lifecycle-only session ended without summary, handoff, or consolidation",
-                    );
-                    if let Some(key) = ingest_key {
-                        state.writer.complete_observation_ingest(proj, key).await?;
-                    }
-                    return Ok(());
-                }
-                ai_memory_store::LifecycleOnlyEndOutcome::Substantive => {
-                    observations = state.reader.observations_for_session(session_id).await?;
-                    debug!(
-                        session = %session_id,
-                        "substantive work raced lifecycle-only SessionEnd; using normal end path",
-                    );
-                    // The writer observed substantive work, so the refreshed
-                    // set cannot still satisfy the lifecycle-only predicate.
-                    debug_assert!(!is_ephemeral_session(&observations));
-                }
-            }
-        }
-        let new_page =
-            synthesize_session_page(ws, proj, session_id, admitted.agent_kind(), &observations);
-        let page_id = state
-            .wiki
-            .write_page(ai_memory_wiki::WritePageRequest {
-                workspace_id: new_page.workspace_id,
-                project_id: new_page.project_id,
-                path: new_page.path.clone(),
-                frontmatter: new_page.frontmatter_json.clone(),
-                body: new_page.body.clone(),
-                tier: new_page.tier,
-                pinned: new_page.pinned,
-                title: None,
-                admission_ctx: None,
-                author_id: None,
-                // Attribute to the operator who OWNED the session, read back
-                // from the session row, not to whoever delivered this
-                // SessionEnd — a spool drain, an operator finalizing a stuck
-                // session, or a shared hook token can all carry a different
-                // identity. NULL stays anonymous/shared, including rows that
-                // predate owner recording.
-                actor: session_actor.clone(),
-                evidence: Vec::new(),
-            })
-            .await?;
-        // The baton follows the SESSION's owner, so it reaches the person who
-        // was working, not whoever flushed the event. Run through the ownership
-        // gate again because even an attributed session remains shared on a
-        // deployment that does not tell its operators apart — otherwise the
-        // baton lands in a bucket the operator's actorless transport cannot
-        // read.
-        let handoff_owner = owner_stamp_for_event(state, session_owner.as_ref()).await;
-        let handoff = (!managed && state.auto_handoff.writes()).then(|| {
-            build_auto_handoff(
-                ws,
-                proj,
-                env.agent,
-                session_id,
-                env.cwd.clone(),
-                &observations,
-                handoff_owner,
-            )
-        });
-        // Automatic SessionEnd handoffs are the bulk of handoff traffic;
-        // skipping admission here would leave a webhook seeing only the
-        // MCP-initiated minority and silently not enforcing its policy.
-        //
-        // Asked BEFORE the write below, which commits and cannot be undone: a
-        // policy answer that arrives after it can only take the baton away
-        // from a session that no longer exists. And whatever the answer is, it
-        // never aborts the handler — a refusal (or a webhook host that is down
-        // or slow, which a reject policy cannot tell apart) skips the handoff
-        // and is logged, while the session page, the queued consolidation and
-        // the auto-commit below still run.
-        //
-        // Only the webhooks that can refuse are awaited here; the observers are
-        // told below, once the row exists, so a mirror is never announced a
-        // baton that a failed insert (or a refusal further down the chain)
-        // meant never happened. Same order as the session-start claim and the
-        // MCP tools that raise this op.
-        let (handoff, admission_ctx) = match handoff {
-            Some(handoff) => {
-                match state
-                    .wiki
-                    .authorize_operation(
-                        ws,
-                        proj,
-                        ai_memory_wiki::AdmissionOp::HandoffBegin,
-                        session_actor.clone(),
-                        skip_webhooks,
-                    )
-                    .await
-                {
-                    Ok(ctx) => (Some(handoff), ctx),
-                    Err(e) => {
-                        warn!(
-                            session = %session_id,
-                            error = %e,
-                            "auto handoff refused by admission chain; session ends without a baton",
-                        );
-                        (None, None)
-                    }
-                }
-            }
-            None => (None, None),
-        };
-        // The end stamp and the baton commit in one transaction: a crash
-        // between them would leave an ended session whose successor has
-        // nothing to pick up. A managed run and an admission refusal both take
-        // the second arm, ending the session with no handoff at all.
-        let handoff_id = match handoff {
-            Some(handoff) => Some(
-                state
-                    .writer
-                    .end_admitted_session_with_handoff(admitted.clone(), Some(page_id), handoff)
-                    .await?,
-            ),
-            None => {
-                state
-                    .writer
-                    .end_admitted_session(admitted.clone(), Some(page_id))
-                    .await?;
-                None
-            }
-        };
-        if handoff_id.is_some()
-            && let Some(ctx) = &admission_ctx
-        {
-            state.wiki.notify_operation_observers(ctx);
-        }
-        // Auto-commit the wiki tree so the session/handoff/log.md
-        // changes land in git in one atomic snapshot.
-        let commit_msg = format!(
-            "session {}: {}",
-            short_id(&session_id.to_string()),
-            new_page.title.chars().take(60).collect::<String>(),
-        );
-        match state.wiki.commit_all(&commit_msg) {
-            Ok(Some(oid)) => debug!(commit = %oid, "wiki auto-commit"),
-            Ok(None) => debug!("wiki clean; no auto-commit"),
-            Err(e) => warn!(error = %e, "auto-commit failed"),
-        }
-        // Persist the optional LLM work before acknowledging the hook, after
-        // deterministic wiki writes are committed so the worker cannot race
-        // their git snapshot. Stale redelivery above repairs cancellation in
-        // the narrow window after `end_session`.
-        enqueue_session_end_consolidation(state, session_id, ws, proj).await?;
-        if let Some(handoff_id) = handoff_id {
-            info!(
-                session = %session_id,
-                page = %new_page.path,
-                handoff = %handoff_id,
-                "session ended; summary page + open handoff created",
-            );
-        } else if managed {
-            info!(
-                session = %session_id,
-                page = %new_page.path,
-                managed_run = ?managed_run,
-                "managed session ended; summary page written without duplicate legacy handoff",
-            );
-        } else {
-            // Only reachable through the admission refusal above, which already
-            // warned with the reason; without this arm the refusal would be
-            // logged as a managed session end and hide why the baton is gone.
-            info!(
-                session = %session_id,
-                page = %new_page.path,
-                "session ended; summary page written without a handoff (admission refused)",
-            );
-        }
+        complete_session_end(
+            state,
+            &admitted,
+            SessionEndMode::Hook {
+                cwd: env.cwd.clone(),
+                managed,
+                managed_run,
+                skip_webhooks,
+            },
+        )
+        .await?;
     }
 
     if let Some(key) = ingest_key {

@@ -92,6 +92,10 @@ pub enum HookSessionAdmission {
         /// Result of claiming and inserting the observation.
         ingest: IngestObservationOutcome,
     },
+    /// Server-side idle finalization observed fresh non-terminal activity
+    /// after `idle_before_micros` inside the write transaction and aborted
+    /// without inserting an observation.
+    StillActive,
     /// A terminal event was already fully represented by this persisted session.
     AlreadyEnded {
         /// Writer-issued guard for the persisted session.
@@ -1508,7 +1512,7 @@ pub fn end_lifecycle_only_session(
     session_id: &SessionId,
 ) -> StoreResult<LifecycleOnlyEndOutcome> {
     let tx = conn.transaction()?;
-    let outcome = end_lifecycle_only_session_in_tx(&tx, session_id)?;
+    let outcome = end_lifecycle_only_session_in_tx(&tx, session_id, true)?;
     tx.commit()?;
     Ok(outcome)
 }
@@ -1516,6 +1520,7 @@ pub fn end_lifecycle_only_session(
 fn end_lifecycle_only_session_in_tx(
     tx: &Transaction<'_>,
     session_id: &SessionId,
+    reopen_handoff: bool,
 ) -> StoreResult<LifecycleOnlyEndOutcome> {
     // Substantive is defined POSITIVELY: at least one observation that is
     // real work (a user prompt or a tool use). This MUST stay in sync with
@@ -1537,6 +1542,11 @@ fn end_lifecycle_only_session_in_tx(
         return Ok(LifecycleOnlyEndOutcome::Substantive);
     }
     end_session_row(tx, session_id, None)?;
+    if !reopen_handoff {
+        return Ok(LifecycleOnlyEndOutcome::Ended {
+            reopened_handoff: None,
+        });
+    }
     let reopened: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = tx
         .query_row(
             "UPDATE handoffs \
@@ -1665,6 +1675,47 @@ pub fn admit_hook_session_event(
     owner_filter: &OwnerFilter,
     ingest_key: Option<&str>,
 ) -> StoreResult<HookSessionAdmission> {
+    admit_hook_session_event_inner(conn, session, obs, owner_filter, ingest_key, None)
+}
+
+/// Atomically admit a server-side idle-timeout `SessionEnd` iff the session's
+/// latest non-`session-end` activity is still at or before `idle_before_micros`.
+///
+/// Running the idle check inside the write transaction eliminates the race
+/// window where a live hook inserts fresh activity between a reader scan and
+/// synthetic `SessionEnd` admission. For previously ended sessions, also
+/// requires at least one substantive observation after `ended_at` so late
+/// `stop`/`notification` deliveries do not trigger redundant re-consolidation.
+pub fn admit_idle_session_end(
+    conn: &mut Connection,
+    session: &NewSession,
+    obs: &NewObservation,
+    ingest_key: &str,
+    idle_before_micros: i64,
+) -> StoreResult<HookSessionAdmission> {
+    if obs.kind != ObservationKind::SessionEnd {
+        return Err(StoreError::InvalidState(
+            "admit_idle_session_end requires a SessionEnd observation".into(),
+        ));
+    }
+    admit_hook_session_event_inner(
+        conn,
+        session,
+        obs,
+        &OwnerFilter::Any,
+        Some(ingest_key),
+        Some(idle_before_micros),
+    )
+}
+
+fn admit_hook_session_event_inner(
+    conn: &mut Connection,
+    session: &NewSession,
+    obs: &NewObservation,
+    owner_filter: &OwnerFilter,
+    ingest_key: Option<&str>,
+    idle_before_micros: Option<i64>,
+) -> StoreResult<HookSessionAdmission> {
     if obs.session_id != session.id
         || obs.workspace_id != session.workspace_id
         || obs.project_id != session.project_id
@@ -1738,7 +1789,22 @@ pub fn admit_hook_session_event(
         agent_kind: session.agent_kind,
         owner,
     };
-    if session_end && ended_at.is_some() {
+    if let Some(idle_before) = idle_before_micros {
+        let last_activity: i64 = tx.query_row(
+            "SELECT COALESCE( \
+                 (SELECT MAX(o.created_at) FROM observations o \
+                  WHERE o.session_id = s.id AND o.kind != 'session-end'), \
+                 s.started_at \
+             ) FROM sessions s WHERE s.id = ?1",
+            params![session.id.as_bytes()],
+            |r| r.get(0),
+        )?;
+        if last_activity > idle_before {
+            tx.commit()?;
+            return Ok(HookSessionAdmission::StillActive);
+        }
+    }
+    if session_end && let Some(ended_at_ts) = ended_at {
         let count: u64 = tx.query_row(
             "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
             params![session.id.as_bytes()],
@@ -1747,6 +1813,22 @@ pub fn admit_hook_session_event(
         if count <= ended_count {
             tx.commit()?;
             return Ok(HookSessionAdmission::AlreadyEnded { session: guard });
+        }
+        if idle_before_micros.is_some() {
+            let has_resumed_substantive: bool = tx.query_row(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM observations \
+                     WHERE session_id = ?1 \
+                       AND kind IN ('user-prompt', 'pre-tool-use', 'post-tool-use') \
+                       AND created_at > ?2 \
+                 )",
+                params![session.id.as_bytes(), ended_at_ts],
+                |r| r.get(0),
+            )?;
+            if !has_resumed_substantive {
+                tx.commit()?;
+                return Ok(HookSessionAdmission::AlreadyEnded { session: guard });
+            }
         }
     }
     let ingest = if let Some(key) = ingest_key {
@@ -1825,14 +1907,35 @@ pub fn end_admitted_session(
     Ok(())
 }
 
-/// Guarded hook lifecycle-only end.
+/// Guarded hook lifecycle-only end (reopens any handoff claimed by this session).
 pub fn end_admitted_lifecycle_only_session(
     conn: &mut Connection,
     admitted: &AdmittedSession,
 ) -> StoreResult<LifecycleOnlyEndOutcome> {
+    end_admitted_lifecycle_only_session_inner(conn, admitted, true)
+}
+
+/// Guarded lifecycle-only end that preserves any accepted handoff rather than
+/// reopening it.
+///
+/// Server-side idle finalization uses this variant so closing a quiet session
+/// whose original client window may still hold a claimed handoff in context
+/// never violates the single-claim handoff invariant (#16).
+pub fn end_admitted_lifecycle_only_session_preserving_handoffs(
+    conn: &mut Connection,
+    admitted: &AdmittedSession,
+) -> StoreResult<LifecycleOnlyEndOutcome> {
+    end_admitted_lifecycle_only_session_inner(conn, admitted, false)
+}
+
+fn end_admitted_lifecycle_only_session_inner(
+    conn: &mut Connection,
+    admitted: &AdmittedSession,
+    reopen_handoff: bool,
+) -> StoreResult<LifecycleOnlyEndOutcome> {
     let tx = conn.transaction()?;
     validate_admitted_session(&tx, admitted)?;
-    let outcome = end_lifecycle_only_session_in_tx(&tx, &admitted.session_id)?;
+    let outcome = end_lifecycle_only_session_in_tx(&tx, &admitted.session_id, reopen_handoff)?;
     tx.commit()?;
     Ok(outcome)
 }
@@ -6750,7 +6853,9 @@ pub(crate) mod tests {
             | HookSessionAdmission::EndOpen { session, .. }
             | HookSessionAdmission::ReEnd { session, .. }
             | HookSessionAdmission::AlreadyEnded { session } => session,
-            HookSessionAdmission::InvalidMissingEnd | HookSessionAdmission::InvalidScopedEnd => {
+            HookSessionAdmission::InvalidMissingEnd
+            | HookSessionAdmission::InvalidScopedEnd
+            | HookSessionAdmission::StillActive => {
                 panic!("expected admitted session")
             }
         }

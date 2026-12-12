@@ -24,6 +24,7 @@ mod cli;
 mod commands;
 mod config;
 mod http_client;
+pub(crate) mod idle_sessions;
 mod logging;
 mod marker;
 mod process_guard;

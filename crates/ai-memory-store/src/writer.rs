@@ -166,6 +166,13 @@ pub(crate) enum WriteCmd {
         ingest_key: Option<String>,
         reply: oneshot::Sender<StoreResult<HookSessionAdmission>>,
     },
+    AdmitIdleSessionEnd {
+        session: NewSession,
+        obs: NewObservation,
+        ingest_key: String,
+        idle_before_micros: i64,
+        reply: oneshot::Sender<StoreResult<HookSessionAdmission>>,
+    },
     EndAdmittedSession {
         admitted: AdmittedSession,
         summary_page_id: Option<PageId>,
@@ -179,6 +186,7 @@ pub(crate) enum WriteCmd {
     },
     EndAdmittedLifecycleOnlySession {
         admitted: AdmittedSession,
+        reopen_handoff: bool,
         reply: oneshot::Sender<StoreResult<LifecycleOnlyEndOutcome>>,
     },
     CompleteObservationIngest {
@@ -1040,6 +1048,28 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Atomically admit a server-side idle-timeout `SessionEnd` iff the
+    /// session's latest non-`session-end` activity is still at or before
+    /// `idle_before_micros`.
+    pub async fn admit_idle_session_end(
+        &self,
+        session: NewSession,
+        obs: Sanitized<NewObservation>,
+        ingest_key: String,
+        idle_before_micros: i64,
+    ) -> StoreResult<HookSessionAdmission> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::AdmitIdleSessionEnd {
+            session,
+            obs: obs.into_inner(),
+            ingest_key,
+            idle_before_micros,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Guarded hook end.
     pub async fn end_admitted_session(
         &self,
@@ -1074,7 +1104,7 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Guarded hook lifecycle-only end.
+    /// Guarded hook lifecycle-only end (reopens any handoff claimed by this session).
     pub async fn end_admitted_lifecycle_only_session(
         &self,
         admitted: AdmittedSession,
@@ -1082,6 +1112,23 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::EndAdmittedLifecycleOnlySession {
             admitted,
+            reopen_handoff: true,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Guarded lifecycle-only end that keeps any accepted handoff claimed
+    /// rather than reopening it (used by server-side idle auto-finalization).
+    pub async fn end_admitted_lifecycle_only_session_preserving_handoffs(
+        &self,
+        admitted: AdmittedSession,
+    ) -> StoreResult<LifecycleOnlyEndOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::EndAdmittedLifecycleOnlySession {
+            admitted,
+            reopen_handoff: false,
             reply: tx,
         })
         .await?;
@@ -2868,6 +2915,22 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 );
                 send_or_warn(reply, result, "admit_hook_session_event");
             }
+            WriteCmd::AdmitIdleSessionEnd {
+                session,
+                obs,
+                ingest_key,
+                idle_before_micros,
+                reply,
+            } => {
+                let result = ops::admit_idle_session_end(
+                    &mut conn,
+                    &session,
+                    &obs,
+                    &ingest_key,
+                    idle_before_micros,
+                );
+                send_or_warn(reply, result, "admit_idle_session_end");
+            }
             WriteCmd::EndAdmittedSession {
                 admitted,
                 summary_page_id,
@@ -2891,8 +2954,18 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 );
                 send_or_warn(reply, result, "end_admitted_session_with_handoff");
             }
-            WriteCmd::EndAdmittedLifecycleOnlySession { admitted, reply } => {
-                let result = ops::end_admitted_lifecycle_only_session(&mut conn, &admitted);
+            WriteCmd::EndAdmittedLifecycleOnlySession {
+                admitted,
+                reopen_handoff,
+                reply,
+            } => {
+                let result = if reopen_handoff {
+                    ops::end_admitted_lifecycle_only_session(&mut conn, &admitted)
+                } else {
+                    ops::end_admitted_lifecycle_only_session_preserving_handoffs(
+                        &mut conn, &admitted,
+                    )
+                };
                 send_or_warn(reply, result, "end_admitted_lifecycle_only_session");
             }
             WriteCmd::CompleteObservationIngest {

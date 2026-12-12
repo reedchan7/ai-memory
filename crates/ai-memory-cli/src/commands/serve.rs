@@ -1250,7 +1250,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
             // reads it. Two instances would report zeros to the operator
             // while the real counts accumulated somewhere unreachable.
             let ingest_metrics = std::sync::Arc::new(ai_memory_core::IngestMetrics::default());
-            let hooks = hook_router(HookState {
+            let hook_state = HookState {
                 ingest_metrics: ingest_metrics.clone(),
                 workspace_id: ws,
                 project_id: proj,
@@ -1286,7 +1286,13 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
                 mid_session_routing: config.routing.mid_session,
                 auto_handoff: config.handoff.auto,
-            });
+            };
+            let idle_session_finalize_task = crate::idle_sessions::spawn_idle_session_finalizer(
+                config.maintenance.idle_session_policy(),
+                hook_state.clone(),
+                cancel.child_token(),
+            );
+            let hooks = hook_router(hook_state);
             let workstreams = workstream_router(WorkstreamState {
                 writer: store.writer.clone(),
                 reader: store.reader.clone(),
@@ -1579,24 +1585,24 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 }
             };
             cancel.cancel();
-            if let Some(task) = session_consolidation_task {
-                // Bounded like the drain above. The worker can be parked in
-                // `claim_session_consolidation` or `release_session_consolidation`,
-                // neither of which races the cancellation, behind the
-                // single-writer actor's queue — an unbounded join here would
-                // sit outside the shutdown bound entirely (#699).
-                match tokio::time::timeout(SHUTDOWN_GRACE, task).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "SessionEnd consolidation worker join failed");
-                    }
-                    Err(_) => tracing::warn!(
-                        grace_secs = SHUTDOWN_GRACE.as_secs(),
-                        "SessionEnd consolidation worker did not stop within the shutdown \
-                         grace period; exiting anyway"
-                    ),
-                }
-            }
+            // Join both background workers concurrently under ONE shared
+            // `SHUTDOWN_GRACE` deadline so shutdown never stacks sequential
+            // grace windows. Either worker can be parked behind the
+            // single-writer actor's queue — an unbounded join here would sit
+            // outside the shutdown bound entirely (#699).
+            let shutdown_deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+            tokio::join!(
+                join_optional_task_until(
+                    idle_session_finalize_task,
+                    "idle-session auto-finalizer",
+                    shutdown_deadline,
+                ),
+                join_optional_task_until(
+                    session_consolidation_task,
+                    "SessionEnd consolidation worker",
+                    shutdown_deadline,
+                ),
+            );
             if let Some(serve_result) = serve_result {
                 serve_result?;
             }
@@ -1977,6 +1983,26 @@ async fn start_maintenance_scheduler(
         info!(jobs = tasks.len(), "scheduled maintenance started");
     }
     tasks
+}
+
+async fn join_optional_task_until(
+    task: Option<tokio::task::JoinHandle<()>>,
+    label: &str,
+    deadline: tokio::time::Instant,
+) {
+    let Some(task) = task else {
+        return;
+    };
+    match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "{label} join failed");
+        }
+        Err(_) => tracing::warn!(
+            grace_secs = SHUTDOWN_GRACE.as_secs(),
+            "{label} did not stop within the shutdown grace period; exiting anyway"
+        ),
+    }
 }
 
 /// The B3 dream scheduler loop: on its interval, run the dream pass across every
@@ -3390,6 +3416,7 @@ mod tests {
                 forget_sweep_interval_secs: 1,
                 lint_interval_secs: 1,
                 embedding_backfill_interval_secs: 1,
+                ..MaintenanceSettings::default()
             },
             AutoImproveSettings::default(),
             store.reader.clone(),
@@ -3426,12 +3453,14 @@ mod tests {
                 forget_sweep_interval_secs: 0,
                 lint_interval_secs: 60,
                 embedding_backfill_interval_secs: 0,
+                ..MaintenanceSettings::default()
             },
             MaintenanceSettings {
                 enabled: true,
                 forget_sweep_interval_secs: 60,
                 lint_interval_secs: 0,
                 embedding_backfill_interval_secs: 0,
+                ..MaintenanceSettings::default()
             },
         ] {
             let (_tmp, store, wiki, _ws, _first, _second) = two_project_wiki().await;

@@ -2128,6 +2128,21 @@ or overdue job runs once after a bounded startup delay. Failed runs are not
 recorded as successful and retry after that bounded delay. Embedding backfill
 remains opt-in and keeps its interval-only behavior (no startup catch-up).
 
+Idle-session auto-finalization also runs in HTTP mode under `[maintenance]`
+(`idle_session_finalize_interval_secs = 900`, `idle_session_timeout_secs = 7200`,
+`idle_session_max_age_secs = 259200`, `idle_session_max_per_tick = 4` up to 64,
+`idle_session_all_agents = false`). By default it targets harnesses without a
+native `SessionEnd` hook (`antigravity-cli`, `kiro-cli`, `pool`, `zcode`) so
+long-lived sessions on native-end harnesses (such as Claude Code and Codex)
+stay open until their real `SessionEnd` arrives; set
+`idle_session_all_agents = true` to also sweep crashed or abandoned sessions on
+native-end harnesses. Eligible open sessions — and previously ended sessions
+that resumed with substantive work — are finalized automatically once quiet for
+2 hours, routing through the standard `SessionEnd` summary, git commit, and
+optional LLM consolidation pipeline while preserving accepted handoffs. The
+72-hour lookback cap prevents bursting through ancient historical backlogs, and
+setting `idle_session_finalize_interval_secs = 0` disables the job.
+
 ---
 
 ## Bootstrap mid-project

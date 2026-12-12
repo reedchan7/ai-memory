@@ -1138,6 +1138,11 @@ pub struct SlotSettings {
     pub per_user: bool,
 }
 
+/// Hard upper bound on `maintenance.idle_session_max_per_tick` so a single
+/// scheduled tick cannot hold the single-writer SQLite queue or spawn an
+/// unbounded burst of git commits / consolidation jobs.
+pub const MAX_IDLE_SESSIONS_PER_TICK: usize = 64;
+
 /// `[maintenance]` scheduled server jobs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1155,6 +1160,94 @@ pub struct MaintenanceSettings {
     /// Interval for embedding backfill. `0` disables this job.
     /// Defaults to off because it may call a paid provider.
     pub embedding_backfill_interval_secs: u64,
+    /// Interval for scanning idle open/resumed sessions and auto-finalizing them
+    /// (by default scoped to harnesses without a native `SessionEnd` hook:
+    /// Antigravity, Kiro, Pool, and ZCode). `0` disables this job.
+    pub idle_session_finalize_interval_secs: u64,
+    /// How long a session must have had no new observations before it is
+    /// considered idle and auto-finalized. Defaults to 2 hours (`7200`).
+    pub idle_session_timeout_secs: u64,
+    /// Lookback cap on a session's last activity timestamp when auto-finalizing,
+    /// so enabling the feature does not burst through an ancient historical
+    /// backlog. `0` removes the upper age cap. Defaults to 72 hours (`259200`).
+    pub idle_session_max_age_secs: u64,
+    /// Maximum number of idle sessions finalized per scheduled tick (`1..=64`,
+    /// or `0` to disable). Defaults to `4` to keep git commits and optional LLM
+    /// consolidation bounded.
+    pub idle_session_max_per_tick: usize,
+    /// When `false` (the default), idle-session auto-finalization only targets
+    /// harnesses without a native `SessionEnd` hook (`antigravity-cli`,
+    /// `kiro-cli`, `pool`, `zcode`), leaving long-lived interactive sessions on
+    /// native-end harnesses (e.g. Claude Code, Codex) open until their native
+    /// `SessionEnd` fires. Set `true` to also sweep crashed/abandoned sessions
+    /// from native-end harnesses.
+    pub idle_session_all_agents: bool,
+}
+
+/// Resolved, enabled policy for server-side idle-session auto-finalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleSessionFinalizePolicy {
+    /// Scan cadence.
+    pub interval: std::time::Duration,
+    /// Quiet period (in seconds) before an open/resumed session is finalized.
+    pub idle_timeout_secs: u64,
+    /// Upper lookback cap on `last_activity_at` (in seconds); `0` means unbounded.
+    pub max_age_secs: u64,
+    /// Maximum sessions finalized per tick.
+    pub max_per_tick: usize,
+    /// Whether to include harnesses that emit a native `SessionEnd` hook.
+    pub include_native_session_end_agents: bool,
+}
+
+impl MaintenanceSettings {
+    /// Validate maintenance settings at config load time.
+    ///
+    /// # Errors
+    /// Returns an error when idle-session auto-finalization is enabled with an
+    /// impossible lookback window (`idle_session_max_age_secs <= idle_session_timeout_secs`)
+    /// or an `idle_session_max_per_tick` exceeding [`MAX_IDLE_SESSIONS_PER_TICK`].
+    pub fn validate(&self) -> Result<()> {
+        if self.idle_session_policy().is_some() {
+            if self.idle_session_max_age_secs > 0
+                && self.idle_session_max_age_secs <= self.idle_session_timeout_secs
+            {
+                anyhow::bail!(
+                    "maintenance.idle_session_max_age_secs ({}) must be 0 (unbounded) or greater \
+                     than maintenance.idle_session_timeout_secs ({})",
+                    self.idle_session_max_age_secs,
+                    self.idle_session_timeout_secs
+                );
+            }
+            if self.idle_session_max_per_tick > MAX_IDLE_SESSIONS_PER_TICK {
+                anyhow::bail!(
+                    "maintenance.idle_session_max_per_tick ({}) must be at most {}",
+                    self.idle_session_max_per_tick,
+                    MAX_IDLE_SESSIONS_PER_TICK
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the active idle-session auto-finalization policy, or `None` when
+    /// disabled (`enabled = false` or any required cadence/timeout/cap is `0`).
+    #[must_use]
+    pub const fn idle_session_policy(&self) -> Option<IdleSessionFinalizePolicy> {
+        if !self.enabled
+            || self.idle_session_finalize_interval_secs == 0
+            || self.idle_session_timeout_secs == 0
+            || self.idle_session_max_per_tick == 0
+        {
+            return None;
+        }
+        Some(IdleSessionFinalizePolicy {
+            interval: std::time::Duration::from_secs(self.idle_session_finalize_interval_secs),
+            idle_timeout_secs: self.idle_session_timeout_secs,
+            max_age_secs: self.idle_session_max_age_secs,
+            max_per_tick: self.idle_session_max_per_tick,
+            include_native_session_end_agents: self.idle_session_all_agents,
+        })
+    }
 }
 
 impl Default for MaintenanceSettings {
@@ -1164,6 +1257,11 @@ impl Default for MaintenanceSettings {
             forget_sweep_interval_secs: 86_400,
             lint_interval_secs: 86_400,
             embedding_backfill_interval_secs: 0,
+            idle_session_finalize_interval_secs: 900,
+            idle_session_timeout_secs: 7_200,
+            idle_session_max_age_secs: 259_200,
+            idle_session_max_per_tick: 4,
+            idle_session_all_agents: false,
         }
     }
 }
@@ -1432,6 +1530,7 @@ impl Config {
         {
             anyhow::bail!("auto_improve.scheduler.experience_{message}");
         }
+        config.maintenance.validate()?;
 
         // Fail at startup rather than shipping a prompt that is all scaffolding
         // and no observations: below this floor the fixed system prompt and page
@@ -2468,6 +2567,13 @@ mod tests {
         assert_eq!(cfg.maintenance.forget_sweep_interval_secs, 86_400);
         assert_eq!(cfg.maintenance.lint_interval_secs, 86_400);
         assert_eq!(cfg.maintenance.embedding_backfill_interval_secs, 0);
+        assert_eq!(cfg.maintenance.idle_session_finalize_interval_secs, 900);
+        assert_eq!(cfg.maintenance.idle_session_timeout_secs, 7_200);
+        assert_eq!(cfg.maintenance.idle_session_max_age_secs, 259_200);
+        assert_eq!(cfg.maintenance.idle_session_max_per_tick, 4);
+        assert!(!cfg.maintenance.idle_session_all_agents);
+        let idle_policy = cfg.maintenance.idle_session_policy().unwrap();
+        assert!(!idle_policy.include_native_session_end_agents);
         assert_eq!(cfg.decay.breadth_weight, 0.0);
         // Observation pruning must stay OFF by default: an install that never
         // opts in keeps every raw observation it has today.
@@ -2602,6 +2708,78 @@ mod tests {
                 "tier {tier:?} must decay at the default scalar λ",
             );
         }
+    }
+
+    #[test]
+    fn load_rejects_idle_session_max_age_not_greater_than_timeout() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[maintenance]\nidle_session_timeout_secs = 7200\nidle_session_max_age_secs = 3600\n",
+        )
+        .unwrap();
+        let err = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+            .expect_err("impossible idle-session lookback window must fail closed");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("idle_session_max_age_secs")
+                && rendered.contains("idle_session_timeout_secs"),
+            "unexpected error: {rendered}"
+        );
+    }
+
+    #[test]
+    fn load_rejects_idle_session_max_per_tick_above_cap() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[maintenance]\nidle_session_max_per_tick = {}\n",
+                MAX_IDLE_SESSIONS_PER_TICK + 1
+            ),
+        )
+        .unwrap();
+        let err = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+            .expect_err("oversized idle_session_max_per_tick must fail closed");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("idle_session_max_per_tick"),
+            "unexpected error: {rendered}"
+        );
+    }
+
+    #[test]
+    fn load_allows_small_idle_session_max_age_when_job_is_disabled() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[maintenance]\nidle_session_finalize_interval_secs = 0\nidle_session_timeout_secs = 7200\nidle_session_max_age_secs = 3600\nidle_session_max_per_tick = 1000\n",
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(cfg.maintenance.idle_session_policy().is_none());
+    }
+
+    #[test]
+    fn load_parses_idle_session_all_agents_opt_in() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[maintenance]\nidle_session_all_agents = true\n",
+        )
+        .unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(cfg.maintenance.idle_session_all_agents);
+        assert!(
+            cfg.maintenance
+                .idle_session_policy()
+                .unwrap()
+                .include_native_session_end_agents
+        );
     }
 
     /// A zero, negative, or non-finite half-life converts to a nonsensical λ,

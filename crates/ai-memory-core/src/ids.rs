@@ -328,6 +328,21 @@ impl AgentKind {
         }
     }
 
+    /// Whether this harness's lifecycle-hook protocol emits a native
+    /// `SessionEnd` event.
+    ///
+    /// Harnesses without a native `SessionEnd` (`antigravity-cli`, `kiro-cli`,
+    /// `pool`, `zcode`) only emit turn-level `Stop` events, so their sessions
+    /// remain open until finalized manually or by the server's idle-session
+    /// auto-finalizer.
+    #[must_use]
+    pub const fn has_native_session_end(self) -> bool {
+        !matches!(
+            self,
+            Self::AntigravityCli | Self::KiroCli | Self::Pool | Self::Zcode
+        )
+    }
+
     /// Parse a known wire string or common alias. Unknown values map
     /// to [`AgentKind::Other`], which keeps hook ingestion tolerant of
     /// typos or future agents.
@@ -539,6 +554,26 @@ mod tests {
         // destructive handoff fetch must not happen from its native hook.
         assert!(!AgentKind::Pool.session_start_injects_handoff());
         assert!(!AgentKind::Pool.user_prompt_injects_handoff());
+    }
+
+    #[test]
+    fn has_native_session_end_identifies_harnesses_without_session_end_hook() {
+        let without_native: Vec<AgentKind> = AgentKind::ALL
+            .into_iter()
+            .filter(|kind| !kind.has_native_session_end())
+            .collect();
+        assert_eq!(
+            without_native,
+            vec![
+                AgentKind::AntigravityCli,
+                AgentKind::KiroCli,
+                AgentKind::Pool,
+                AgentKind::Zcode,
+            ]
+        );
+        assert!(AgentKind::ClaudeCode.has_native_session_end());
+        assert!(AgentKind::Codex.has_native_session_end());
+        assert!(AgentKind::Cursor.has_native_session_end());
     }
 
     #[test]

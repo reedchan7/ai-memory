@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Server-side idle-session auto-finalization in HTTP mode under `[maintenance]`
+  (`idle_session_finalize_interval_secs = 900`, `idle_session_timeout_secs = 7200`,
+  `idle_session_max_age_secs = 259200`, `idle_session_max_per_tick = 4` capped
+  at 64, `idle_session_all_agents = false`). By default, targets harnesses
+  without a native `SessionEnd` hook (`antigravity-cli`, `kiro-cli`, `pool`,
+  `zcode`) — leaving long-lived sessions on native-end harnesses open unless
+  `idle_session_all_agents = true` is opted in. Open sessions and previously
+  ended sessions that resumed with substantive work are finalized automatically
+  once quiet past the idle timeout, using an atomic write-transaction idle
+  guard, deterministic generation-scoped ingest keys with bounded exponential
+  backoff on failure, canonical `SessionEnd` summary/wiki/consolidation
+  handling, persisted owner attribution, and non-reopening lifecycle-only close
+  so claimed handoffs never break single-claim semantics.
 - Added the `ai-memory-dream` Agent Skill (`skills/ai-memory-dream/`) with a
   four-phase host-frontier-first memory consolidation workflow (blocking weak/
   Flash server LLMs by default), a zero-dependency read-only SQLite preflight

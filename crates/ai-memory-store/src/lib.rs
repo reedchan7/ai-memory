@@ -67,9 +67,9 @@ pub use reader::{
     AutoImproveParkedClaim, BriefPageBody, BriefingPage, BriefingSnapshot, ClientActivity,
     ContaminationFinding, ContaminationReport, ContaminationSummary, ContradictionEdge,
     DecayCandidate, DecayTombstone, DerivedIndexStatus, EmbeddingTripleCount, FeedbackFinding,
-    GraphVia, HealthDetail, HealthPage, ObservationHit, ObservationOrder, ObservationPage,
-    ObservationPageResult, ObservationRecord, OpenSession, PageAuthor, PageHit, PageHitWithMeta,
-    PageLinks, PageMeta, PageSummary, ProjectSummary, RELATED_WALK_MAX_DEPTH,
+    GraphVia, HealthDetail, HealthPage, IdleSessionCandidate, ObservationHit, ObservationOrder,
+    ObservationPage, ObservationPageResult, ObservationRecord, OpenSession, PageAuthor, PageHit,
+    PageHitWithMeta, PageLinks, PageMeta, PageSummary, ProjectSummary, RELATED_WALK_MAX_DEPTH,
     RELATED_WALK_MAX_NODES, ReaderPool, ReindexTargetStatus, RelatedNode, RelatedPage,
     RrfContributions, ScopeRow, SearchExplain, SessionDependentRows, SessionEndDisposition,
     SessionSummary, SettledPage, StatusCounts, StorageStatus, StoredEmbedding, StoredPageBody,
@@ -4300,6 +4300,572 @@ mod tests {
             )
             .unwrap();
         assert_eq!(claim_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn list_idle_sessions_filters_active_ancient_ended_and_includes_resumed() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "showmaker-runtime", None)
+            .await
+            .unwrap();
+
+        let now = jiff::Timestamp::now().as_microsecond();
+        let hour = 3_600 * 1_000_000_i64;
+
+        let make_session = |sid: SessionId, obs_ts: i64| {
+            let writer = store.writer.clone();
+            let db_path = store.db_path().to_path_buf();
+            async move {
+                writer
+                    .begin_session(NewSession {
+                        id: sid,
+                        workspace_id: ws,
+                        project_id: proj,
+                        agent_kind: AgentKind::AntigravityCli,
+                        cwd: Some(std::path::PathBuf::from("/tmp/showmaker-runtime")),
+                        actor_user: None,
+                    })
+                    .await
+                    .unwrap();
+                let obs_id = writer
+                    .insert_observation(Sanitized::new(
+                        NewObservation {
+                            session_id: sid,
+                            workspace_id: ws,
+                            project_id: proj,
+                            kind: ObservationKind::UserPrompt,
+                            extension: None,
+                            source_event: None,
+                            title: "prompt".into(),
+                            body: "work".into(),
+                            importance: 5,
+                        },
+                        &Sanitizer::default(),
+                    ))
+                    .await
+                    .unwrap();
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute(
+                    "UPDATE sessions SET started_at = ?1 WHERE id = ?2",
+                    params![obs_ts - 60_000_000, sid.as_bytes()],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE observations SET created_at = ?1 WHERE id = ?2",
+                    params![obs_ts, obs_id.as_bytes()],
+                )
+                .unwrap();
+            }
+        };
+
+        let idle_older = SessionId::new();
+        make_session(idle_older, now - 5 * hour).await;
+
+        let idle_newer = SessionId::new();
+        make_session(idle_newer, now - 3 * hour).await;
+
+        let active_recent = SessionId::new();
+        make_session(active_recent, now - hour / 2).await;
+
+        let ancient_backlog = SessionId::new();
+        make_session(ancient_backlog, now - 10 * 24 * hour).await;
+
+        let ended_clean = SessionId::new();
+        make_session(ended_clean, now - 4 * hour).await;
+        store.writer.end_session(ended_clean, None).await.unwrap();
+
+        let ended_late_stop = SessionId::new();
+        make_session(ended_late_stop, now - 5 * hour).await;
+        store
+            .writer
+            .end_session(ended_late_stop, None)
+            .await
+            .unwrap();
+        let late_stop_obs = store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    session_id: ended_late_stop,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::Stop,
+                    extension: None,
+                    source_event: None,
+                    title: "late stop".into(),
+                    body: String::new(),
+                    importance: 2,
+                },
+                &Sanitizer::default(),
+            ))
+            .await
+            .unwrap();
+        {
+            let conn = Connection::open(store.db_path()).unwrap();
+            conn.execute(
+                "UPDATE sessions SET ended_at = ?1 WHERE id = ?2",
+                params![now - 5 * hour + 10_000_000, ended_late_stop.as_bytes()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE observations SET created_at = ?1 WHERE id = ?2",
+                params![now - 4 * hour, late_stop_obs.as_bytes()],
+            )
+            .unwrap();
+        }
+
+        let ended_resumed = SessionId::new();
+        make_session(ended_resumed, now - 6 * hour).await;
+        store.writer.end_session(ended_resumed, None).await.unwrap();
+        let resumed_obs = store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    session_id: ended_resumed,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "follow-up".into(),
+                    body: "more work after idle finalize".into(),
+                    importance: 5,
+                },
+                &Sanitizer::default(),
+            ))
+            .await
+            .unwrap();
+        {
+            let conn = Connection::open(store.db_path()).unwrap();
+            conn.execute(
+                "UPDATE sessions SET ended_at = ?1 WHERE id = ?2",
+                params![now - 6 * hour + 10_000_000, ended_resumed.as_bytes()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE observations SET created_at = ?1 WHERE id = ?2",
+                params![now - 4 * hour, resumed_obs.as_bytes()],
+            )
+            .unwrap();
+        }
+
+        // A native SessionEnd harness (`claude-code`) is skipped by default and
+        // included only when `include_native_session_end_agents = true`.
+        let claude_idle = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                id: claude_idle,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::ClaudeCode,
+                cwd: None,
+                actor_user: None,
+            })
+            .await
+            .unwrap();
+        {
+            let conn = Connection::open(store.db_path()).unwrap();
+            conn.execute(
+                "UPDATE sessions SET started_at = ?1 WHERE id = ?2",
+                params![now - 4 * hour - 30_000_000, claude_idle.as_bytes()],
+            )
+            .unwrap();
+        }
+
+        let idle_before = now - 2 * hour;
+        let floor = Some(now - 72 * hour);
+        let candidates = store
+            .reader
+            .list_idle_sessions_to_finalize(idle_before, floor, false, 10)
+            .await
+            .unwrap();
+        let ids: Vec<SessionId> = candidates.iter().map(|c| c.session_id).collect();
+        assert_eq!(
+            ids,
+            vec![idle_older, ended_resumed, idle_newer],
+            "must select idle open + substantive-resumed non-native-end sessions within window, skipping late Stop and claude-code"
+        );
+        assert_eq!(candidates[0].workspace_id, ws);
+        assert_eq!(candidates[0].project_id, proj);
+        assert_eq!(candidates[0].agent_kind, AgentKind::AntigravityCli);
+        assert_eq!(candidates[0].ended_observation_count, 0);
+        assert_eq!(candidates[1].ended_observation_count, 1);
+
+        // Opting in to all agents surfaces the idle `claude-code` session too.
+        let all_agents = store
+            .reader
+            .list_idle_sessions_to_finalize(idle_before, floor, true, 10)
+            .await
+            .unwrap();
+        assert!(all_agents.iter().any(|c| c.session_id == claude_idle));
+
+        // Limit bounds per-tick work.
+        let capped = store
+            .reader
+            .list_idle_sessions_to_finalize(idle_before, floor, false, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            capped.iter().map(|c| c.session_id).collect::<Vec<_>>(),
+            vec![idle_older, ended_resumed]
+        );
+
+        // Unbounded floor (None) includes ancient backlog too.
+        let unbounded = store
+            .reader
+            .list_idle_sessions_to_finalize(idle_before, None, false, 10)
+            .await
+            .unwrap();
+        assert!(unbounded.iter().any(|c| c.session_id == ancient_backlog));
+    }
+
+    #[tokio::test]
+    async fn list_idle_sessions_agent_filter_matches_agent_kind_capability_table() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "agent-filter-parity", None)
+            .await
+            .unwrap();
+        let old_ts = jiff::Timestamp::now().as_microsecond() - 5 * 3_600 * 1_000_000;
+        let mut expected_without_native = std::collections::HashSet::new();
+        for kind in AgentKind::ALL {
+            let sid = SessionId::new();
+            store
+                .writer
+                .begin_session(NewSession {
+                    id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: kind,
+                    cwd: None,
+                    actor_user: None,
+                })
+                .await
+                .unwrap();
+            let conn = Connection::open(store.db_path()).unwrap();
+            conn.execute(
+                "UPDATE sessions SET started_at = ?1 WHERE id = ?2",
+                params![old_ts, sid.as_bytes()],
+            )
+            .unwrap();
+            if !kind.has_native_session_end() {
+                expected_without_native.insert(kind);
+            }
+        }
+
+        let idle_before = jiff::Timestamp::now().as_microsecond() - 3_600 * 1_000_000;
+        let filtered = store
+            .reader
+            .list_idle_sessions_to_finalize(idle_before, None, false, 64)
+            .await
+            .unwrap();
+        let observed: std::collections::HashSet<AgentKind> =
+            filtered.iter().map(|c| c.agent_kind).collect();
+        assert_eq!(
+            observed, expected_without_native,
+            "SQL agent filter in list_idle_sessions_to_finalize must stay in sync with AgentKind::has_native_session_end"
+        );
+    }
+
+    #[tokio::test]
+    async fn admit_idle_session_end_guards_activity_key_replay_and_preserving_handoffs() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "idle-atomic-guard", None)
+            .await
+            .unwrap();
+        let now = jiff::Timestamp::now().as_microsecond();
+        let hour = 3_600 * 1_000_000_i64;
+
+        // 1. Atomic StillActive guard: fresh activity newer than idle_before must
+        //    abort admission without writing an observation or claiming the key.
+        let active_sid = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                id: active_sid,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::AntigravityCli,
+                cwd: None,
+                actor_user: None,
+            })
+            .await
+            .unwrap();
+        let active_key = format!("idle-{}-0", active_sid.0.simple());
+        let admission = store
+            .writer
+            .admit_idle_session_end(
+                NewSession {
+                    id: active_sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::AntigravityCli,
+                    cwd: None,
+                    actor_user: None,
+                },
+                Sanitized::new(
+                    NewObservation {
+                        session_id: active_sid,
+                        workspace_id: ws,
+                        project_id: proj,
+                        kind: ObservationKind::SessionEnd,
+                        extension: None,
+                        source_event: Some("idle-session-finalize".into()),
+                        title: "session-end (idle timeout)".into(),
+                        body: String::new(),
+                        importance: 2,
+                    },
+                    &Sanitizer::default(),
+                ),
+                active_key.clone(),
+                now - 2 * hour,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(admission, HookSessionAdmission::StillActive));
+        assert!(
+            store
+                .reader
+                .observations_for_session(active_sid)
+                .await
+                .unwrap()
+                .is_empty(),
+            "StillActive rejection must not insert any observation"
+        );
+        assert!(
+            !store
+                .writer
+                .complete_observation_ingest_if_claimed(proj, active_key)
+                .await
+                .unwrap(),
+            "StillActive rejection must not claim an ingest_key"
+        );
+
+        // 2. Deterministic key replay + preserving accepted handoff on idle
+        //    lifecycle-only close (invariant #16).
+        let handoff_id = store
+            .writer
+            .insert_handoff(ai_memory_core::NewHandoff {
+                workspace_id: ws,
+                project_id: proj,
+                from_agent: AgentKind::ClaudeCode,
+                from_session_id: None,
+                to_agent: None,
+                cwd: None,
+                summary: "pending task".into(),
+                open_questions: vec![],
+                next_steps: vec!["finish task".into()],
+                files_touched: vec![],
+                owner_user: None,
+            })
+            .await
+            .unwrap();
+
+        let idle_sid = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                id: idle_sid,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::AntigravityCli,
+                cwd: None,
+                actor_user: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .writer
+                .accept_handoff(ai_memory_core::HandoffAcceptance {
+                    handoff_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    accepting_agent: AgentKind::AntigravityCli,
+                    accepting_session: Some(idle_sid),
+                    accepting_user: None,
+                    owner_filter: ai_memory_core::OwnerFilter::Any,
+                    receiving_cwd: None,
+                })
+                .await
+                .unwrap()
+        );
+        {
+            let conn = Connection::open(store.db_path()).unwrap();
+            conn.execute(
+                "UPDATE sessions SET started_at = ?1 WHERE id = ?2",
+                params![now - 5 * hour, idle_sid.as_bytes()],
+            )
+            .unwrap();
+        }
+
+        let make_end = || {
+            (
+                NewSession {
+                    id: idle_sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::AntigravityCli,
+                    cwd: None,
+                    actor_user: None,
+                },
+                Sanitized::new(
+                    NewObservation {
+                        session_id: idle_sid,
+                        workspace_id: ws,
+                        project_id: proj,
+                        kind: ObservationKind::SessionEnd,
+                        extension: None,
+                        source_event: Some("idle-session-finalize".into()),
+                        title: "session-end (idle timeout)".into(),
+                        body: String::new(),
+                        importance: 2,
+                    },
+                    &Sanitizer::default(),
+                ),
+            )
+        };
+        let idle_key = format!("idle-{}-0", idle_sid.0.simple());
+        let (s1, o1) = make_end();
+        let first = store
+            .writer
+            .admit_idle_session_end(s1, o1, idle_key.clone(), now - 2 * hour)
+            .await
+            .unwrap();
+        let admitted = match first {
+            HookSessionAdmission::EndOpen {
+                session,
+                ingest: IngestObservationOutcome::Inserted(_),
+            } => session,
+            other => panic!("expected EndOpen/Inserted, got {other:?}"),
+        };
+
+        // Replaying the same key before completion (simulating a post-admission
+        // failure retry) must ignore the synthetic SessionEnd's timestamp and
+        // return ResumePending without inserting a second observation.
+        let (s2, o2) = make_end();
+        let second = store
+            .writer
+            .admit_idle_session_end(s2, o2, idle_key.clone(), now - 2 * hour)
+            .await
+            .unwrap();
+        assert!(matches!(
+            second,
+            HookSessionAdmission::EndOpen {
+                ingest: IngestObservationOutcome::ResumePending,
+                ..
+            }
+        ));
+        assert_eq!(
+            store
+                .reader
+                .observations_for_session(idle_sid)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "deterministic key retry must never insert duplicate synthetic SessionEnd observations"
+        );
+
+        let end_outcome = store
+            .writer
+            .end_admitted_lifecycle_only_session_preserving_handoffs(admitted)
+            .await
+            .unwrap();
+        assert_eq!(
+            end_outcome,
+            LifecycleOnlyEndOutcome::Ended {
+                reopened_handoff: None
+            },
+            "idle lifecycle-only close must not reopen an accepted handoff"
+        );
+        let open_handoffs = store
+            .reader
+            .list_handoffs(
+                ws,
+                proj,
+                Some(ai_memory_core::HandoffState::Open),
+                ai_memory_core::OwnerFilter::Any,
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(
+            open_handoffs.is_empty(),
+            "accepted handoff must stay accepted rather than returning to the open pool"
+        );
+
+        // 3. Late non-substantive Stop after ended_at must be rejected as
+        //    AlreadyEnded by admit_idle_session_end (no spurious ReEnd).
+        let late_stop_id = store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    session_id: idle_sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::Stop,
+                    extension: None,
+                    source_event: None,
+                    title: "late stop".into(),
+                    body: String::new(),
+                    importance: 2,
+                },
+                &Sanitizer::default(),
+            ))
+            .await
+            .unwrap();
+        {
+            let conn = Connection::open(store.db_path()).unwrap();
+            conn.execute(
+                "UPDATE sessions SET ended_at = ?1 WHERE id = ?2",
+                params![now - 4 * hour, idle_sid.as_bytes()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE observations SET created_at = ?1 WHERE id = ?2",
+                params![now - 3 * hour, late_stop_id.as_bytes()],
+            )
+            .unwrap();
+        }
+        let (s3, o3) = make_end();
+        let late_admission = store
+            .writer
+            .admit_idle_session_end(
+                s3,
+                o3,
+                format!("idle-{}-1", idle_sid.0.simple()),
+                now - 2 * hour,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(late_admission, HookSessionAdmission::AlreadyEnded { .. }),
+            "late non-substantive Stop after ended_at must return AlreadyEnded, got {late_admission:?}"
+        );
     }
 
     #[tokio::test]

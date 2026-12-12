@@ -777,6 +777,25 @@ pub struct AgentSessionCount {
     pub sessions: u64,
 }
 
+/// An open or resumed session whose activity has gone quiet past the configured
+/// idle threshold and is eligible for server-side auto-finalization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleSessionCandidate {
+    /// Session UUID.
+    pub session_id: SessionId,
+    /// Owning workspace UUID.
+    pub workspace_id: WorkspaceId,
+    /// Owning project UUID.
+    pub project_id: ProjectId,
+    /// Originating harness (`antigravity-cli`, `kiro-cli`, `pool`, `zcode`, …).
+    pub agent_kind: AgentKind,
+    /// Persisted `ended_observation_count` generation (`0` for never-ended sessions),
+    /// used to derive a deterministic idempotency key across retries.
+    pub ended_observation_count: u64,
+    /// Last non-`session-end` activity timestamp (microseconds since Unix epoch).
+    pub last_activity_at: i64,
+}
+
 /// How a `SessionEnd` event should treat its target session — see
 /// [`ReaderPool::session_end_disposition`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3098,6 +3117,119 @@ impl ReaderPool {
                 out.push(OpenSession {
                     session_id: SessionId::from_slice(&id_bytes)?,
                     cwd,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// List open or resumed sessions across all scopes whose last non-`session-end`
+    /// activity has been quiet at or before `idle_before_micros`.
+    ///
+    /// Two indexed candidate branches keep scan cost proportional to open
+    /// sessions plus recent observations instead of all historical sessions:
+    /// 1. Open sessions (`ended_at IS NULL`).
+    /// 2. Previously ended sessions that received at least one substantive
+    ///    observation (`user-prompt`, `pre-tool-use`, `post-tool-use`) after
+    ///    `ended_at` within the `[floor, idle_before_micros]` range
+    ///    (`idx_observations_created_at`) and whose observation count exceeds
+    ///    `ended_observation_count`.
+    ///
+    /// When `include_native_session_end_agents` is `false`, restricts to
+    /// harnesses lacking a native `SessionEnd` hook (`!AgentKind::has_native_session_end`).
+    /// Ordered oldest-idle first.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_idle_sessions_to_finalize(
+        &self,
+        idle_before_micros: i64,
+        not_older_than_micros: Option<i64>,
+        include_native_session_end_agents: bool,
+        limit: usize,
+    ) -> StoreResult<Vec<IdleSessionCandidate>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let floor_micros = not_older_than_micros.unwrap_or(i64::MIN);
+        let include_all = i64::from(include_native_session_end_agents);
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "WITH candidate_ids AS ( \
+                     SELECT s.id \
+                     FROM sessions s \
+                     WHERE s.ended_at IS NULL \
+                       AND (?4 = 1 OR s.agent_kind IN ('antigravity-cli', 'kiro-cli', 'pool', 'zcode')) \
+                     UNION \
+                     SELECT s.id \
+                     FROM observations o \
+                     JOIN sessions s ON s.id = o.session_id \
+                     WHERE o.created_at >= ?2 \
+                       AND o.created_at <= ?1 \
+                       AND o.kind IN ('user-prompt', 'pre-tool-use', 'post-tool-use') \
+                       AND s.ended_at IS NOT NULL \
+                       AND o.created_at > s.ended_at \
+                       AND (?4 = 1 OR s.agent_kind IN ('antigravity-cli', 'kiro-cli', 'pool', 'zcode')) \
+                 ), \
+                 scored AS MATERIALIZED ( \
+                     SELECT \
+                         s.id, \
+                         s.workspace_id, \
+                         s.project_id, \
+                         s.agent_kind, \
+                         s.ended_at, \
+                         s.ended_observation_count, \
+                         COALESCE( \
+                             (SELECT MAX(o.created_at) FROM observations o \
+                              WHERE o.session_id = s.id AND o.kind != 'session-end'), \
+                             s.started_at \
+                         ) AS last_activity_at \
+                     FROM candidate_ids c \
+                     JOIN sessions s ON s.id = c.id \
+                 ) \
+                 SELECT id, workspace_id, project_id, agent_kind, ended_observation_count, last_activity_at \
+                 FROM scored \
+                 WHERE last_activity_at <= ?1 \
+                   AND last_activity_at >= ?2 \
+                   AND ( \
+                       ended_at IS NULL \
+                       OR (SELECT COUNT(*) FROM observations o WHERE o.session_id = scored.id) > ended_observation_count \
+                   ) \
+                 ORDER BY last_activity_at ASC, id ASC \
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![idle_before_micros, floor_micros, limit_i64, include_all],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, u64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (
+                    id_bytes,
+                    ws_bytes,
+                    proj_bytes,
+                    agent_str,
+                    ended_observation_count,
+                    last_activity_at,
+                ) = row?;
+                out.push(IdleSessionCandidate {
+                    session_id: SessionId::from_slice(&id_bytes)?,
+                    workspace_id: WorkspaceId::from_slice(&ws_bytes)?,
+                    project_id: ProjectId::from_slice(&proj_bytes)?,
+                    agent_kind: AgentKind::from_wire(&agent_str),
+                    ended_observation_count,
+                    last_activity_at,
                 });
             }
             Ok(out)
