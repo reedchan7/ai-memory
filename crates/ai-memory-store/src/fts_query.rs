@@ -72,7 +72,13 @@ pub fn prepare_fts5_query(raw: &str) -> String {
                 .collect();
             cleaned
                 .split_whitespace()
-                .map(quote_fts5_token)
+                .flat_map(|part| {
+                    if part.chars().any(is_cjk_ideograph) {
+                        expand_cjk_or_single_token(part)
+                    } else {
+                        vec![quote_fts5_token(part)]
+                    }
+                })
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>()
@@ -183,15 +189,140 @@ fn prepare_fts5_token(token: &str) -> Vec<String> {
         return token
             .replace(':', " ")
             .split_whitespace()
-            .map(quote_fts5_token)
+            .flat_map(|part| {
+                if part.chars().any(is_cjk_ideograph) {
+                    expand_cjk_or_single_token(part)
+                } else {
+                    vec![quote_fts5_token(part)]
+                }
+            })
             .collect();
     }
 
-    if should_quote_fts5_token(token) {
-        vec![quote_fts5_token(token)]
-    } else {
-        vec![token.to_string()]
+    expand_cjk_or_single_token(token)
+}
+
+fn is_cjk_ideograph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+fn is_cjk_filler_bigram(bg: &str) -> bool {
+    matches!(
+        bg,
+        "怎么"
+            | "什么"
+            | "为什"
+            | "哪个"
+            | "哪些"
+            | "是否"
+            | "要不要"
+            | "要不"
+            | "不用"
+            | "不要"
+            | "可以"
+            | "需要"
+            | "我们"
+            | "这个"
+            | "那个"
+            | "一个"
+            | "没有"
+            | "不是"
+            | "时候"
+            | "如何"
+            | "一下"
+            | "做什"
+            | "是谁"
+            | "给谁"
+    )
+}
+
+/// Expand unquoted tokens containing CJK runs so unspaced Chinese sentences
+/// (e.g. `字幕样式怎么烧录验收` or mixed `为什么不用Codex做评审了`) match 2-gram prefix
+/// (`字幕*`) and identifier tokens under SQLite's whitespace-based `unicode61` tokenizer.
+fn expand_cjk_or_single_token(token: &str) -> Vec<String> {
+    if token.contains('"')
+        || token.starts_with("title:")
+        || token.starts_with("body:")
+        || !token.chars().any(is_cjk_ideograph)
+    {
+        return if should_quote_fts5_token(token) {
+            vec![quote_fts5_token(token)]
+        } else {
+            vec![token.to_string()]
+        };
     }
+
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+
+    push_unique(if should_quote_fts5_token(token) {
+        quote_fts5_token(token)
+    } else {
+        token.to_string()
+    });
+
+    // Split into contiguous CJK vs non-CJK segments.
+    let mut chars = token.chars().peekable();
+    let mut cjk_grams_added = 0usize;
+    while let Some(&first) = chars.peek() {
+        let seg_is_cjk = is_cjk_ideograph(first);
+        let mut seg = String::new();
+        while let Some(&c) = chars.peek() {
+            if is_cjk_ideograph(c) == seg_is_cjk {
+                seg.push(c);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if seg_is_cjk {
+            let cjk_vec: Vec<char> = seg.chars().collect();
+            if cjk_vec.len() == 2 {
+                let s: String = cjk_vec.into_iter().collect();
+                if !is_cjk_filler_bigram(&s) {
+                    push_unique(format!("{s}*"));
+                }
+            } else if cjk_vec.len() >= 3 {
+                for win in cjk_vec.windows(2) {
+                    if cjk_grams_added >= 24 {
+                        break;
+                    }
+                    let bg: String = win.iter().collect();
+                    if !is_cjk_filler_bigram(&bg) {
+                        push_unique(format!("{bg}*"));
+                        cjk_grams_added += 1;
+                    }
+                }
+            }
+        } else {
+            for sub in seg
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_punctuation() && !matches!(c, '_' | '-') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+                .split_whitespace()
+            {
+                if sub.len() >= 2 && !is_stopword(sub) {
+                    push_unique(quote_fts5_token(sub));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn has_unknown_bare_column(token: &str) -> bool {
@@ -472,5 +603,30 @@ mod tests {
     #[test]
     fn known_columns_are_preserved() {
         assert_eq!(prepare_fts5_query("title:handoff"), "title:handoff");
+        assert_eq!(prepare_fts5_query("title:字幕样式"), "title:字幕样式");
+    }
+
+    #[test]
+    fn unspaced_chinese_and_mixed_sentences_expand_to_bigram_prefixes_and_identifiers() {
+        let q1 = prepare_fts5_query("字幕样式怎么烧录验收");
+        assert_parses(&q1);
+        assert!(q1.contains("字幕*"), "{q1}");
+        assert!(q1.contains("烧录*"), "{q1}");
+        assert!(q1.contains("验收*"), "{q1}");
+        assert!(
+            !q1.contains("怎么*"),
+            "filler bigram should be skipped: {q1}"
+        );
+
+        let q2 = prepare_fts5_query("为什么不用Codex做评审了");
+        assert_parses(&q2);
+        assert!(q2.contains("\"Codex\""), "{q2}");
+        assert!(q2.contains("评审*"), "{q2}");
+
+        let q3 = prepare_fts5_query("提交合并进dev要不要推送");
+        assert_parses(&q3);
+        assert!(q3.contains("\"dev\""), "{q3}");
+        assert!(q3.contains("合并*"), "{q3}");
+        assert!(q3.contains("推送*"), "{q3}");
     }
 }

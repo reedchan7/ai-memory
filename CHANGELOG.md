@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `store`, open automatic handoffs written earlier are no longer injected.
 
 ### Fixed
+- FTS5 query preparation (`prepare_fts5_query`) now expands unquoted tokens
+  containing CJK ideograph runs into 2-gram prefix terms (filtering common
+  Chinese filler bigrams and capping expansion at 24 bigrams) while preserving
+  embedded Latin/ASCII identifiers, so unspaced Chinese and mixed Chinese/ASCII
+  queries match reliably under SQLite's whitespace-based `unicode61` tokenizer.
 - `GeminiProvider` now honours `AI_MEMORY_LLM_REASONING_EFFORT` /
   `llm_reasoning_effort` instead of silently dropping it at factory
   construction. When unset, Gemini keeps its existing model-specific defaults
