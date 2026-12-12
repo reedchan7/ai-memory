@@ -314,7 +314,8 @@ pub struct Config {
     /// `max`, `ultra`, `persistent`. Each provider maps this to its
     /// native request field (OpenAI `reasoning_effort`, OpenRouter
     /// `reasoning`, xAI Grok `reasoning_effort`, Anthropic
-    /// `output_config.effort`, Codex `reasoning.effort`).
+    /// `output_config.effort`, Codex `reasoning.effort`, Gemini
+    /// `generationConfig.thinkingConfig`).
     pub llm_reasoning_effort: Option<ReasoningEffort>,
     /// Extra HTTP headers attached to every LLM chat request, as
     /// `Name: Value` (or `Name=Value`) entries. Empty by default.

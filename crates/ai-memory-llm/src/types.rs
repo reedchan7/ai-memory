@@ -151,8 +151,13 @@ pub struct ChatResponse {
 /// - Anthropic Messages: `output_config.effort` plus adaptive/disabled
 ///   `thinking` on models that accept those fields
 /// - ChatGPT/Codex Responses: `reasoning.effort` (same OpenAI wire clamp)
+/// - Google Gemini: `generationConfig.thinkingConfig.thinkingLevel`
+///   (`LOW`/`MEDIUM`/`HIGH`/`XHIGH`/`MAX`, with `minimal` clamped to `LOW`,
+///   `ultra`/`persistent` clamped to `MAX`, and `xhigh` clamped to `HIGH` on
+///   models that reject `XHIGH`); `none` sends `thinkingBudget: 0` where
+///   supported
 ///
-/// Gemini and Copilot ignore the key.
+/// Copilot ignores the key.
 ///
 /// Omitting the config key (Rust `None`) leaves the model default;
 /// [`Self::None`] is the wire value `none` (disable reasoning where the
@@ -228,6 +233,25 @@ impl ReasoningEffort {
             Self::Minimal => Some(Self::Low),
             Self::Ultra | Self::Persistent => Some(Self::Max),
             other => Some(other),
+        }
+    }
+
+    /// Google Gemini `generationConfig.thinkingConfig.thinkingLevel` value.
+    ///
+    /// `none` returns `None` so the Gemini provider can disable thinking via
+    /// `thinkingBudget: 0` on models that accept it. `minimal` clamps to
+    /// `LOW` because Gemini 4 models reject `MINIMAL` with HTTP 400; `ultra`
+    /// and `persistent` clamp to `MAX`. Callers also clamp `XHIGH` for
+    /// Gemini models that reject it.
+    #[must_use]
+    pub const fn gemini_thinking_level(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Minimal | Self::Low => Some("LOW"),
+            Self::Medium => Some("MEDIUM"),
+            Self::High => Some("HIGH"),
+            Self::XHigh => Some("XHIGH"),
+            Self::Max | Self::Ultra | Self::Persistent => Some("MAX"),
         }
     }
 }
@@ -463,6 +487,23 @@ mod tests {
         #[case] expected: ReasoningEffort,
     ) {
         assert_eq!(input.openai_wire_effort(), expected);
+    }
+
+    #[rstest]
+    #[case::none(ReasoningEffort::None, None)]
+    #[case::minimal(ReasoningEffort::Minimal, Some("LOW"))]
+    #[case::low(ReasoningEffort::Low, Some("LOW"))]
+    #[case::medium(ReasoningEffort::Medium, Some("MEDIUM"))]
+    #[case::high(ReasoningEffort::High, Some("HIGH"))]
+    #[case::xhigh(ReasoningEffort::XHigh, Some("XHIGH"))]
+    #[case::max(ReasoningEffort::Max, Some("MAX"))]
+    #[case::ultra(ReasoningEffort::Ultra, Some("MAX"))]
+    #[case::persistent(ReasoningEffort::Persistent, Some("MAX"))]
+    fn gemini_maps_thinking_level(
+        #[case] input: ReasoningEffort,
+        #[case] expected: Option<&'static str>,
+    ) {
+        assert_eq!(input.gemini_thinking_level(), expected);
     }
     #[test]
     fn parse_accepts_both_separators_and_trims() {

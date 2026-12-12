@@ -19,7 +19,7 @@ use tracing::debug;
 use crate::error::{LlmError, LlmResult};
 use crate::provider::LlmProvider;
 use crate::response::{provider_error_body, response_json_limited};
-use crate::types::{ChatRequest, ChatResponse, ExtraHeaders, Role, Usage};
+use crate::types::{ChatRequest, ChatResponse, ExtraHeaders, ReasoningEffort, Role, Usage};
 
 /// Default Gemini API base.
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -31,12 +31,13 @@ pub struct GeminiProvider {
     base_url: String,
     model: String,
     timeout: Duration,
+    reasoning_effort: Option<ReasoningEffort>,
     extra_headers: ExtraHeaders,
 }
 
 impl GeminiProvider {
     /// Construct a provider given an API key and model id (e.g.
-    /// `gemini-3.5-flash`).
+    /// `gemini-4-neon`).
     ///
     /// # Errors
     /// Returns a `reqwest::Error` if the HTTP client cannot be built.
@@ -48,6 +49,7 @@ impl GeminiProvider {
             base_url: DEFAULT_BASE_URL.to_string(),
             model: model.into(),
             timeout: Duration::from_secs(crate::DEFAULT_REQUEST_TIMEOUT_SECS),
+            reasoning_effort: None,
             extra_headers: ExtraHeaders::default(),
         })
     }
@@ -64,6 +66,15 @@ impl GeminiProvider {
     #[must_use]
     pub fn with_timeout_secs(mut self, secs: u64) -> Self {
         self.timeout = Duration::from_secs(secs);
+        self
+    }
+
+    /// Configure `generationConfig.thinkingConfig` from the shared
+    /// [`ReasoningEffort`] knob. `None` keeps Gemini's model-specific default
+    /// behaviour.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = effort;
         self
     }
 
@@ -117,8 +128,26 @@ struct GeminiGenerationConfig {
 
 #[derive(Debug, Serialize)]
 struct GeminiThinkingConfig {
-    #[serde(rename = "thinkingBudget")]
-    thinking_budget: i32,
+    #[serde(rename = "thinkingBudget", skip_serializing_if = "Option::is_none")]
+    thinking_budget: Option<i32>,
+    #[serde(rename = "thinkingLevel", skip_serializing_if = "Option::is_none")]
+    thinking_level: Option<&'static str>,
+}
+
+impl GeminiThinkingConfig {
+    const fn budget(budget: i32) -> Self {
+        Self {
+            thinking_budget: Some(budget),
+            thinking_level: None,
+        }
+    }
+
+    const fn level(level: &'static str) -> Self {
+        Self {
+            thinking_budget: None,
+            thinking_level: Some(level),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +176,8 @@ struct GeminiCandidateContent {
 struct GeminiResponsePart {
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    thought: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,12 +241,14 @@ impl GeminiProvider {
             parts: vec![GeminiPart { text: s }],
         });
         let response_mime_type = response_schema.as_ref().map(|_| "application/json");
+        let thinking_config = thinking_config_for(&self.model, self.reasoning_effort);
+        debug!(model = %self.model, ?thinking_config, "built gemini request");
         GeminiRequest {
             contents,
             system_instruction,
             generation_config: GeminiGenerationConfig {
                 max_output_tokens: request.max_tokens,
-                thinking_config: default_thinking_config_for(&self.model),
+                thinking_config,
                 temperature: request.temperature,
                 response_mime_type,
                 response_schema,
@@ -263,6 +296,45 @@ impl GeminiProvider {
     }
 }
 
+fn thinking_config_for(
+    model: &str,
+    effort: Option<ReasoningEffort>,
+) -> Option<GeminiThinkingConfig> {
+    let Some(effort) = effort else {
+        return default_thinking_config_for(model);
+    };
+    let lower = model.to_ascii_lowercase();
+    match effort.gemini_thinking_level() {
+        None => {
+            // `ReasoningEffort::None`: disable thinking via `thinkingBudget: 0`,
+            // except on `gemini-3.5-flash-lite` which rejects `thinkingBudget: 0`
+            // with HTTP 400 ("Request contains an invalid argument").
+            if rejects_zero_thinking_budget(&lower) {
+                None
+            } else {
+                Some(GeminiThinkingConfig::budget(0))
+            }
+        }
+        Some("XHIGH") if !supports_xhigh_thinking_level(&lower) => {
+            // Verified against the live Gemini API: `gemini-4-neon` accepts
+            // `thinkingLevel: "XHIGH"`, while `gemini-4-carbon`,
+            // `gemini-3.5-flash`, `gemini-2.5-pro`, and `gemini-2.5-flash`
+            // reject it with HTTP 400. Clamp to `HIGH` so switching models
+            // never turns a configured effort into a 400.
+            Some(GeminiThinkingConfig::level("HIGH"))
+        }
+        Some(level) => Some(GeminiThinkingConfig::level(level)),
+    }
+}
+
+fn rejects_zero_thinking_budget(model_lower: &str) -> bool {
+    model_lower.contains("gemini-3.5-flash") && model_lower.contains("-lite")
+}
+
+fn supports_xhigh_thinking_level(model_lower: &str) -> bool {
+    model_lower.contains("gemini-4-neon")
+}
+
 fn default_thinking_config_for(model: &str) -> Option<GeminiThinkingConfig> {
     let model = model.to_ascii_lowercase();
     // These matches are substring matches, so `gemini-N.5-flash` also covers
@@ -278,9 +350,10 @@ fn default_thinking_config_for(model: &str) -> Option<GeminiThinkingConfig> {
     // default thinking and let hidden thought tokens truncate strict JSON,
     // which is the whole reason this function exists.
     let is_25_flash = model.contains("gemini-2.5-flash");
-    let is_35_flash_non_lite = model.contains("gemini-3.5-flash") && !model.contains("-lite");
+    let is_35_flash_non_lite =
+        model.contains("gemini-3.5-flash") && !rejects_zero_thinking_budget(&model);
     if is_25_flash || is_35_flash_non_lite {
-        return Some(GeminiThinkingConfig { thinking_budget: 0 });
+        return Some(GeminiThinkingConfig::budget(0));
     }
     None
 }
@@ -291,6 +364,7 @@ fn first_text(response: &GeminiResponse) -> Option<String> {
     let joined: String = content
         .parts
         .iter()
+        .filter(|p| !p.thought)
         .filter_map(|p| p.text.as_deref())
         .collect();
     if joined.is_empty() {
@@ -664,5 +738,173 @@ mod tests {
         let request = ChatRequest::user_prompt("emit json");
         let body = serde_json::to_value(provider.build_request(&request, None)).unwrap();
         assert!(body.pointer("/generationConfig/thinkingConfig").is_none());
+    }
+
+    #[test]
+    fn build_request_maps_reasoning_effort_on_gemini_4_neon() {
+        let cases = [
+            (ReasoningEffort::None, json!({ "thinkingBudget": 0 })),
+            (ReasoningEffort::Minimal, json!({ "thinkingLevel": "LOW" })),
+            (ReasoningEffort::Low, json!({ "thinkingLevel": "LOW" })),
+            (
+                ReasoningEffort::Medium,
+                json!({ "thinkingLevel": "MEDIUM" }),
+            ),
+            (ReasoningEffort::High, json!({ "thinkingLevel": "HIGH" })),
+            (ReasoningEffort::XHigh, json!({ "thinkingLevel": "XHIGH" })),
+            (ReasoningEffort::Max, json!({ "thinkingLevel": "MAX" })),
+            (ReasoningEffort::Ultra, json!({ "thinkingLevel": "MAX" })),
+            (
+                ReasoningEffort::Persistent,
+                json!({ "thinkingLevel": "MAX" }),
+            ),
+        ];
+
+        let request = ChatRequest::user_prompt("emit json");
+        for (effort, expected) in cases {
+            let provider = GeminiProvider::new(SecretString::from("test-key"), "gemini-4-neon")
+                .unwrap()
+                .with_reasoning_effort(Some(effort));
+            let body = serde_json::to_value(provider.build_request(&request, None)).unwrap();
+            assert_eq!(
+                body.pointer("/generationConfig/thinkingConfig"),
+                Some(&expected),
+                "unexpected thinkingConfig for {effort:?}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_request_clamps_xhigh_to_high_on_models_without_xhigh() {
+        let request = ChatRequest::user_prompt("emit json");
+        for model in [
+            "gemini-4-carbon",
+            "gemini-3.5-flash",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+        ] {
+            let provider = GeminiProvider::new(SecretString::from("test-key"), model)
+                .unwrap()
+                .with_reasoning_effort(Some(ReasoningEffort::XHigh));
+            let body = serde_json::to_value(provider.build_request(&request, None)).unwrap();
+            assert_eq!(
+                body.pointer("/generationConfig/thinkingConfig"),
+                Some(&json!({ "thinkingLevel": "HIGH" })),
+                "{model} rejects XHIGH (HTTP 400) and must clamp to HIGH: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_request_explicit_effort_overrides_flash_default_budget() {
+        let provider = GeminiProvider::new(SecretString::from("test-key"), "gemini-3.5-flash")
+            .unwrap()
+            .with_reasoning_effort(Some(ReasoningEffort::High));
+        let body =
+            serde_json::to_value(provider.build_request(&ChatRequest::user_prompt("x"), None))
+                .unwrap();
+        assert_eq!(
+            body.pointer("/generationConfig/thinkingConfig"),
+            Some(&json!({ "thinkingLevel": "HIGH" })),
+            "explicit reasoning_effort must replace the default thinkingBudget: 0: {body}"
+        );
+    }
+
+    #[test]
+    fn build_request_none_effort_omits_thinking_config_on_35_flash_lite() {
+        let provider = GeminiProvider::new(SecretString::from("test-key"), "gemini-3.5-flash-lite")
+            .unwrap()
+            .with_reasoning_effort(Some(ReasoningEffort::None));
+        let body =
+            serde_json::to_value(provider.build_request(&ChatRequest::user_prompt("x"), None))
+                .unwrap();
+        assert!(
+            body["generationConfig"].get("thinkingConfig").is_none(),
+            "3.5-flash-lite rejects thinkingBudget: 0 (HTTP 400); None must omit thinkingConfig: {body}"
+        );
+    }
+
+    #[test]
+    fn first_text_skips_thought_summary_parts() {
+        let response: GeminiResponse = serde_json::from_value(json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "internal chain of thought", "thought": true },
+                        { "text": "{\"answer\":\"ok\"}" }
+                    ]
+                }
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            first_text(&response).as_deref(),
+            Some("{\"answer\":\"ok\"}")
+        );
+    }
+
+    #[tokio::test]
+    async fn build_provider_forwards_reasoning_effort_on_the_wire() {
+        use crate::{ProviderAuth, ProviderChoice, ProviderConfig, build_provider};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-4-neon:generateContent"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "candidates": [{
+                    "content": { "parts": [{ "text": "{\"answer\":\"ok\"}" }] }
+                }],
+                "usageMetadata": { "promptTokenCount": 5, "candidatesTokenCount": 3 },
+                "modelVersion": "gemini-4-neon"
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = build_provider(ProviderConfig {
+            provider: ProviderChoice::Gemini,
+            model: "gemini-4-neon".into(),
+            auth: ProviderAuth::required_api_key_from_env(
+                "GEMINI_API_KEY",
+                Some(SecretString::from("test-key")),
+            ),
+            base_url: Some(server.uri()),
+            compat_strict: true,
+            request_timeout_secs: 30,
+            reasoning_effort: Some(ReasoningEffort::High),
+            extra_headers: ExtraHeaders::default(),
+        })
+        .expect("gemini provider builds");
+
+        provider
+            .complete(ChatRequest::user_prompt("ping"))
+            .await
+            .expect("complete succeeds");
+        provider
+            .complete_structured_raw(
+                ChatRequest::user_prompt("ping"),
+                json!({
+                    "type": "object",
+                    "properties": { "answer": { "type": "string" } },
+                    "required": ["answer"]
+                }),
+            )
+            .await
+            .expect("structured complete succeeds");
+
+        let received = server
+            .received_requests()
+            .await
+            .expect("mock recorded requests");
+        assert_eq!(received.len(), 2);
+        for req in received {
+            let body: serde_json::Value = req.body_json().expect("json body");
+            assert_eq!(
+                body.pointer("/generationConfig/thinkingConfig"),
+                Some(&json!({ "thinkingLevel": "HIGH" })),
+                "factory must forward reasoning_effort to Gemini wire body: {body}"
+            );
+        }
     }
 }

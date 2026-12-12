@@ -1868,7 +1868,11 @@ key to `output_config.effort` and adaptive/disabled thinking on models that
 accept those fields (Haiku 4.5 omits them so the default model does not 400;
 Fable 5 / Mythos 5 / Mythos Preview omit `thinking: disabled` because those
 models reject it). `ultra` and `persistent` clamp to `max` on OpenAI-style
-hosts. Gemini and Copilot ignore the key.
+hosts. Gemini maps the key to `generationConfig.thinkingConfig.thinkingLevel`
+(`minimal` clamps to `LOW`, `ultra`/`persistent` clamp to `MAX`, `xhigh` clamps
+to `HIGH` on models that reject `XHIGH`), and maps `none` to `thinkingBudget: 0`
+on models that accept it (`gemini-3.5-flash-lite` omits it). Copilot ignores the
+key.
 
 [Atlas Cloud](https://www.atlascloud.ai/models/qwen/qwen3.5-flash) uses the
 same provider; no Atlas-specific ai-memory provider is needed. Pass its API key

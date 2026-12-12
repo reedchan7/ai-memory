@@ -27,6 +27,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `store`, open automatic handoffs written earlier are no longer injected.
 
 ### Fixed
+- `GeminiProvider` now honours `AI_MEMORY_LLM_REASONING_EFFORT` /
+  `llm_reasoning_effort` instead of silently dropping it at factory
+  construction. When unset, Gemini keeps its existing model-specific defaults
+  (`thinkingBudget: 0` on `gemini-2.5-flash*` and non-lite `gemini-3.5-flash`,
+  omitted elsewhere); when set, it emits
+  `generationConfig.thinkingConfig.thinkingLevel` (`LOW`/`MEDIUM`/`HIGH`/
+  `XHIGH`/`MAX`, clamping `minimal` → `LOW`, `ultra`/`persistent` → `MAX`, and
+  `xhigh` → `HIGH` on models that reject `XHIGH`) or `thinkingBudget: 0` for
+  `none` (omitted on `gemini-3.5-flash-lite`, which rejects `thinkingBudget: 0`
+  with HTTP 400). Response parsing also ignores `thought: true` parts so thought
+  summaries can never corrupt structured JSON output.
 - `companions/ai-memory-macos/build.sh` no longer fails on machines whose
   active developer directory is Command Line Tools only: SwiftUI `@State`
   needs the `SwiftUIMacros` plugin shipped with full Xcode, so the script
