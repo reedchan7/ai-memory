@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added the `ai-memory-dream` Agent Skill (`skills/ai-memory-dream/`) with a
+  four-phase whole-project memory consolidation workflow, a zero-dependency
+  read-only SQLite preflight inspector (`scripts/dream_inspect.py`), reference
+  rubrics/templates, and an 81-case unittest + Rust-source drift test suite.
+
 ### Changed
 - SessionEnd no longer writes an automatic handoff by default, and SessionStart
   no longer injects one. The rule-built baton ("Continue from: <last prompt>")
