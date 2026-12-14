@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `store`, open automatic handoffs written earlier are no longer injected.
 
 ### Fixed
+- `openai-compat` now sends the required `temperature: 1` to Kimi Code's
+  OpenAI-compatible endpoints (`api.kimi.com` / `api.kimi.ai`), so
+  `kimi-for-coding` and other Kimi Code models no longer reject ai-memory's
+  representative `temperature: 0.2` requests with HTTP 400.
 - FTS5 query preparation (`prepare_fts5_query`) now expands unquoted tokens
   containing CJK ideograph runs into 2-gram prefix terms (filtering common
   Chinese filler bigrams and capping expansion at 24 bigrams) while preserving

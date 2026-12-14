@@ -155,6 +155,17 @@ also set `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, or `GITHUB_TOKEN` on the server.
 > endpoint explicitly rejects that field or returns a malformed shape. Set
 > `AI_MEMORY_LLM_COMPAT_STRICT=false` only for an incompatible endpoint.
 
+Kimi Code membership API keys work through `openai-compat`. Use
+`AI_MEMORY_LLM_BASE_URL=https://api.kimi.com/coding/v1` (China) or
+`https://api.kimi.ai/coding/v1` (overseas), set `LLM_API_KEY` to the key created
+in the Kimi Code Console, and choose a model such as `kimi-for-coding` with
+`AI_MEMORY_LLM_REASONING_EFFORT=low`. Set `AI_MEMORY_LLM_COMPAT_STRICT=false`
+for Kimi Code so complex consolidation responses use the tolerant JSON parser;
+a simple strict-schema smoke test can pass while a complex response omits a
+required field. Kimi Code requires `temperature: 1`; ai-memory applies that
+endpoint-specific value automatically while preserving caller-selected
+temperatures for other compatible providers.
+
 For small-context local models, configure both consolidation limits. The input
 target accounts for the complete rendered prompt, including bounded slot and
 current-page context plus the structured-output schema; the output limit is

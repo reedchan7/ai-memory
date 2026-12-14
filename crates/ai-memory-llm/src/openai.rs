@@ -380,7 +380,14 @@ impl OpenAiProvider {
         // itself clamps oversized requests; forcing the official
         // dialect onto them is the regression Akita flagged in review.
         let (max_tokens, max_completion_tokens, temperature) = match self.dialect {
-            RequestDialect::Compat => (Some(request.max_tokens), None, request.temperature),
+            RequestDialect::Compat => {
+                let temperature = if is_kimi_coding_base(&self.base_url) {
+                    Some(1.0)
+                } else {
+                    request.temperature
+                };
+                (Some(request.max_tokens), None, temperature)
+            }
             RequestDialect::Official => {
                 let capped = request.max_tokens.min(max_output_tokens_for(&self.model));
                 let (mt, mct) = if model_requires_max_completion_tokens(&self.model) {
@@ -601,6 +608,12 @@ fn model_requires_default_temperature(model: &str) -> bool {
 
 pub(crate) fn is_openrouter_base(url: &str) -> bool {
     url.to_ascii_lowercase().contains("openrouter.ai")
+}
+
+fn is_kimi_coding_base(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("https://api.kimi.com/coding/")
+        || lower.starts_with("https://api.kimi.ai/coding/")
 }
 
 fn is_xai_base(url: &str) -> bool {
@@ -1174,6 +1187,31 @@ mod tests {
             (temp - 0.2).abs() < 1e-6,
             "compat dialect must forward temperature unchanged, got {temp}"
         );
+    }
+
+    #[test]
+    fn build_request_kimi_coding_uses_required_temperature() {
+        for base_url in [
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.ai/coding/v1",
+        ] {
+            let p = OpenAiProvider::new(SecretString::new("dummy".into()), "kimi-for-coding")
+                .unwrap()
+                .with_dialect(RequestDialect::Compat)
+                .with_base_url(base_url);
+            let req_input = ChatRequest {
+                system: None,
+                messages: vec![ChatMessage {
+                    role: Role::User,
+                    content: "x".into(),
+                }],
+                max_tokens: 1024,
+                temperature: Some(0.2),
+            };
+            let req = p.build_request(&req_input, None);
+            let json = serde_json::to_value(&req).unwrap();
+            assert_eq!(json["temperature"], json!(1.0), "base URL: {base_url}");
+        }
     }
 
     #[test]
